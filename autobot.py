@@ -18,12 +18,12 @@ from umqtt.simple import MQTTClient
 # ---------- Network ----------
 WIFI_SSID = "YOUR_WIFI"
 WIFI_PASS = "YOUR_PASS"
-MQTT_HOST = "192.168.1.10"   # broker IP
+MQTT_HOST = "10.5.15.187"   # broker IP
 MQTT_PORT = 1883
 
 # ---------- Pins (change to match your wiring) ----------
-L_IN1, L_IN2 = 25, 26        # left drive motor
-R_IN1, R_IN2 = 27, 14        # right drive motor
+L_IN1, L_IN2 = 13, 12        # left drive motor (pins swapped to flip direction)
+R_IN1, R_IN2 = 14, 27        # right drive motor (pins swapped to flip direction)
 C_IN1, C_IN2 = 32, 33        # carousel motor (one-way)
 ENC_PIN = 34                 # single-channel encoder
 HOME_PIN = 35                # hall sensor at slot 0, active LOW (needs external 10k pullup)
