@@ -8,7 +8,7 @@
 #       z/x = Kp down/up   c/v = Kd down/up (live tuning, printed in terminal)
 #       SPACE = emergency stop + reset mission (then press g, d to run again)
 
-import cv2, math, json, time
+import cv2, math, json, os, time
 import numpy as np
 import paho.mqtt.client as mqtt
 
@@ -32,6 +32,8 @@ LOADING_DOCK = (3.5 * FT, 4.5 * FT)
 CELL_CM = 8.0                    # drawing platform cell size
 ARENA_W = 7 * FT
 DRAW_CENTER = (ARENA_W - 15, 15) # center of the 3x3 platform (top-right corner)
+DRAW_STOP = DRAW_CENTER          # TODO: where the robot parks for all 9 drawing drops
+DRAW_HEADING = -math.pi / 2      # TODO: heading while drawing (-pi/2 = facing north, toward the top wall)
 
 # Reference tags lying flat at the CENTER of each tape square (tag id -> arena cm).
 # Calibration needs >= 4 points with no 3 in a line (A, B, C are collinear, so the dock
@@ -39,10 +41,23 @@ DRAW_CENTER = (ARENA_W - 15, 15) # center of the 3x3 platform (top-right corner)
 REF_MARKERS = {0: ZONE_POS["A"], 1: ZONE_POS["B"], 3: ZONE_POS["C"],
                4: LOADING_DOCK, 5: (6.5 * FT, 0.5 * FT)}   # 4 and 5 are TODO: need a tag with that ID
 
-COLOR_TO_SLOT = {"red": 0, "white": 1, "green": 2, "blue": 3}   # set after the RC bot loads
-GOAL_GRID = [["red", "white", "green"],                          # TODO: parse from goal.jpg
-             ["blue", "red", "white"],
-             ["green", "blue", "red"]]
+COLOR_TO_SLOT = {"red": 0, "blue": 1, "black": 2, "green": 3}   # set after the RC bot loads
+
+GOAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal.json")
+
+def load_goal_grid():
+    """GOAL_GRID[row][col] (row 0 = back) from goal.json, written by read_goal.py."""
+    try:
+        with open(GOAL_FILE) as f:
+            grid = json.load(f)["goal_grid"]
+    except (OSError, ValueError, KeyError) as e:
+        raise SystemExit(f"Can't read goal grid from {GOAL_FILE} ({e!r}). Run read_goal.py first.")
+    missing = sorted({c for row in grid for c in row} - set(COLOR_TO_SLOT))
+    if missing:
+        raise SystemExit(f"goal.json uses colors {missing} that aren't in COLOR_TO_SLOT {COLOR_TO_SLOT}")
+    return grid
+
+GOAL_GRID = load_goal_grid()
 
 # Controller tuning
 ARRIVE_TOL_CM = 2.0              # default (drawing grid needs precision)
@@ -93,7 +108,8 @@ client.loop_start()
 
 def send_drive(l, r): client.publish("autobot/drive", json.dumps({"l": round(l, 3), "r": round(r, 3)}))
 def send_select(slot): client.publish("autobot/select", json.dumps({"slot": slot}))
-def send_drop(): client.publish("autobot/drop", "{}")
+def send_drop(ramp=None):   # ramp 0/1/2 = left/middle/right column; None = zone drop
+    client.publish("autobot/drop", json.dumps({} if ramp is None else {"ramp": ramp}))
 def send_stop(): client.publish("autobot/stop", "{}")
 
 # =====================  GEOMETRY  =====================
@@ -214,12 +230,14 @@ def control(pose, target, tol=ARRIVE_TOL_CM):
 
 # =====================  MISSION  =====================
 def drawing_targets():
+    """All 9 drawing drops from one parked spot. The release servo aims the ramp at each column
+    (ramp 0/1/2 = left/middle/right); each column is filled back -> middle -> front."""
+    rows, cols = ("back", "middle", "front"), ("left", "middle", "right")
     out = []
-    for r in range(3):
-        for c in range(3):
-            x = DRAW_CENTER[0] + (c - 1) * CELL_CM
-            y = DRAW_CENTER[1] + (r - 1) * CELL_CM
-            out.append({"pos": (x, y), "slot": COLOR_TO_SLOT[GOAL_GRID[r][c]], "name": f"cell{r}{c}"})
+    for c in range(3):
+        for r in range(3):
+            out.append({"pos": DRAW_STOP, "heading": DRAW_HEADING, "ramp": c,
+                        "slot": COLOR_TO_SLOT[GOAL_GRID[r][c]], "name": f"{rows[r]} {cols[c]}"})
     return out
 
 def order_by_travel(stops, start):
@@ -248,8 +266,8 @@ class Mission:
             stops.append({"pos": (ax, ay), "slot": d["slot"], "name": d["name"] + "_approach",
                           "tol": APPROACH_TOL_CM, "heading": ZONE_HEADING, "approach": True})
             stops.append(dict(d, sel=False))         # carousel already selected at the approach stop
-        # drawing: group by slot for now
-        self.targets = stops + sorted(drawing_targets(), key=lambda t: t["slot"])
+        # drawing: park once, then fill column by column (left -> right, back -> front)
+        self.targets = stops + drawing_targets()
         self.i, self.phase = 0, "START"
         print("plan:", [(t["name"], t["slot"]) for t in self.targets])
 
@@ -304,7 +322,7 @@ class Mission:
                         self.i += 1; self.phase = "START"
                     return 0, 0
                 if now - self.t0 > 0.5:
-                    ev["dropped"] = False; send_drop(); self.phase, self.t0 = "DROPPING", now
+                    ev["dropped"] = False; send_drop(t.get("ramp")); self.phase, self.t0 = "DROPPING", now
                 return 0, 0
             if self.phase == "DROPPING":
                 if ev["dropped"]:
@@ -403,7 +421,7 @@ def main():
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"): break
         elif key == ord("g"): ev["loaded"] = True
-        elif key == ord("d"): ev["drop_msg"] = {"A": "red", "B": "white", "C": "green"}
+        elif key == ord("d"): ev["drop_msg"] = {"A": "red", "B": "blue", "C": "green"}
         elif key == ord("r"): H = Hinv = None
         elif key in (ord("z"), ord("x"), ord("c"), ord("v")):   # live PD tuning
             if key == ord("z"): heading_pid.kp = max(0.0, heading_pid.kp - 0.1)

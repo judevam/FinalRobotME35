@@ -7,7 +7,8 @@
 # Topics:
 #   autobot/drive  {"l":-1..1,"r":-1..1}   wheel speeds (send ~20 Hz)
 #   autobot/select {"slot":0..3}           spin bucket wheel to slot (color)
-#   autobot/drop   {}                      dispense one marble
+#   autobot/drop   {"ramp":0..2}           dispense one marble; ramp = left/middle/right column
+#                                          (omit ramp for zone drops: uses RELEASE_OPEN)
 #   autobot/stop   {}                      stop everything
 #   autobot/status events: hb, slot_ready, dropped, error
 
@@ -41,6 +42,7 @@ SERVO_BASE_MS = 120          # extra settle time added to every bucket move
 
 BLOCK_CLOSED, BLOCK_OPEN = 0, 90         # closed = covers hole (calibrate)
 RELEASE_CLOSED, RELEASE_OPEN = 0, 90     # closed = holds marble, open = dumps to chute
+RAMP_ANGLES = (60, 90, 120)              # release angle that aims the ramp at the left/middle/right column (calibrate)
 BLOCK_OPEN_MS, BLOCK_CLOSE_MS = 400, 300       # time for marble to fall / blocker to re-cover
 RELEASE_OPEN_MS, RELEASE_CLOSE_MS = 500, 250   # time for marble to slide down chute
 
@@ -53,6 +55,7 @@ try:
     BLOCK_OPEN = _c.get("block_open", BLOCK_OPEN)
     RELEASE_CLOSED = _c.get("release_closed", RELEASE_CLOSED)
     RELEASE_OPEN = _c.get("release_open", RELEASE_OPEN)
+    RAMP_ANGLES = tuple(_c.get("ramp_angles", RAMP_ANGLES))
 except Exception:
     pass   # no calib.json yet -> use defaults above
 
@@ -124,6 +127,7 @@ b_wait = 0
 D_IDLE, D_BLOCK_OPEN, D_BLOCK_CLOSE, D_REL_OPEN, D_REL_CLOSE = 0, 1, 2, 3, 4
 d_state = D_IDLE
 d_ms = 0
+d_open = RELEASE_OPEN    # release angle for the current drop (RELEASE_OPEN or a ramp angle)
 
 def select_slot(slot):
     global b_state, b_slot, b_angle, b_ms, b_wait
@@ -151,12 +155,18 @@ def bucket_update():
         b_state = B_IDLE
         publish_status("slot_ready", slot=b_slot)
 
-def start_drop():
-    global d_state, d_ms
+def start_drop(ramp=None):
+    global d_state, d_ms, d_open
     if d_state != D_IDLE:
         publish_status("error", "drop busy"); return
     if b_state != B_IDLE or b_angle is None:
         publish_status("error", "bucket not ready"); return
+    if ramp is None:
+        d_open = RELEASE_OPEN                  # zone drop: normal chute
+    elif ramp in (0, 1, 2):
+        d_open = RAMP_ANGLES[ramp]             # drawing: aim the ramp at this column
+    else:
+        publish_status("error", "bad ramp"); return
     servo_write(release, RELEASE_CLOSED)   # catcher shut before hole opens
     servo_write(block, BLOCK_OPEN)
     d_state = D_BLOCK_OPEN
@@ -170,7 +180,7 @@ def dropper_update():
     if d_state == D_BLOCK_OPEN and t > BLOCK_OPEN_MS:
         servo_write(block, BLOCK_CLOSED); d_state = D_BLOCK_CLOSE; d_ms = time.ticks_ms()
     elif d_state == D_BLOCK_CLOSE and t > BLOCK_CLOSE_MS:
-        servo_write(release, RELEASE_OPEN); d_state = D_REL_OPEN; d_ms = time.ticks_ms()
+        servo_write(release, d_open); d_state = D_REL_OPEN; d_ms = time.ticks_ms()
     elif d_state == D_REL_OPEN and t > RELEASE_OPEN_MS:
         servo_write(release, RELEASE_CLOSED); d_state = D_REL_CLOSE; d_ms = time.ticks_ms()
     elif d_state == D_REL_CLOSE and t > RELEASE_CLOSE_MS:
@@ -195,7 +205,7 @@ def on_message(topic, payload):
     elif t == "autobot/select":
         select_slot(d.get("slot"))
     elif t == "autobot/drop":
-        start_drop()
+        start_drop(d.get("ramp"))
     elif t == "autobot/stop":
         drive_stop()
         servo_write(block, BLOCK_CLOSED)

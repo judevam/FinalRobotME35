@@ -1,0 +1,126 @@
+{
+  "goal_grid": [
+    [
+      "blue",
+      "red",
+      "green"
+    ],
+    [
+      "green",
+      "black",
+      "black"
+    ],
+    [
+      "red",
+      "green",
+      "blue"
+    ]
+  ],
+  "build_order": [
+    {
+      "step": 1,
+      "color": "blue",
+      "col": 0,
+      "row": 0,
+      "where": "back left",
+      "offset": [
+        -1,
+        -1
+      ]
+    },
+    {
+      "step": 2,
+      "color": "green",
+      "col": 0,
+      "row": 1,
+      "where": "middle left",
+      "offset": [
+        -1,
+        0
+      ]
+    },
+    {
+      "step": 3,
+      "color": "red",
+      "col": 0,
+      "row": 2,
+      "where": "front left",
+      "offset": [
+        -1,
+        1
+      ]
+    },
+    {
+      "step": 4,
+      "color": "red",
+      "col": 1,
+      "row": 0,
+      "where": "back middle",
+      "offset": [
+        0,
+        -1
+      ]
+    },
+    {
+      "step": 5,
+      "color": "black",
+      "col": 1,
+      "row": 1,
+      "where": "middle middle",
+      "offset": [
+        0,
+        0
+      ]
+    },
+    {
+      "step": 6,
+      "color": "green",
+      "col": 1,
+      "row": 2,
+      "where": "front middle",
+      "offset": [
+        0,
+        1
+      ]
+    },
+    {
+      "step": 7,
+      "color": "green",
+      "col": 2,
+      "row": 0,
+      "where": "back right",
+      "offset": [
+        1,
+        -1
+      ]
+    },
+    {
+      "step": 8,
+      "color": "black",
+      "col": 2,
+      "row": 1,
+      "where": "middle right",
+      "offset": [
+        1,
+        0
+      ]
+    },
+    {
+      "step": 9,
+      "color": "blue",
+      "col": 2,
+      "row": 2,
+      "where": "front right",
+      "offset": [
+        1,
+        1
+      ]
+    }
+  ],
+  "counts": {
+    "blue": 2,
+    "red": 2,
+    "green": 3,
+    "black": 2
+  }
+}

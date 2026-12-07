@@ -32,6 +32,9 @@ STEPS = [
     ("BLOCK open (marble can fall)", "block", "block_open", None),
     ("RELEASE closed (holds marble)", "release", "release_closed", None),
     ("RELEASE open (marble slides to chute)", "release", "release_open", None),
+    ("RELEASE ramp LEFT column", "release", "ramp_angles", 0),
+    ("RELEASE ramp MIDDLE column", "release", "ramp_angles", 1),
+    ("RELEASE ramp RIGHT column", "release", "ramp_angles", 2),
 ]
 
 def tune(label, name, start):
@@ -59,6 +62,7 @@ def run():
     except Exception:
         cal = {}
     cal.setdefault("slot_angles", [10, 65, 120, 175])
+    cal.setdefault("ramp_angles", [60, 90, 120])
     for label, name, key, idx in STEPS:
         cur = cal[key][idx] if idx is not None else cal.get(key, 0 if "closed" in key else 90)
         v = tune(label, name, cur)
