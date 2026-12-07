@@ -6,7 +6,7 @@
 #
 # Topics:
 #   autobot/drive  {"l":-1..1,"r":-1..1}   wheel speeds (send ~20 Hz)
-#   autobot/select {"slot":0..3}           rotate carousel to slot
+#   autobot/select {"slot":0..3}           spin bucket wheel to slot (color)
 #   autobot/drop   {}                      dispense one marble
 #   autobot/stop   {}                      stop everything
 #   autobot/status events: hb, slot_ready, dropped, error
@@ -16,36 +16,45 @@ from machine import Pin, PWM
 from umqtt.simple import MQTTClient
 
 # ---------- Network ----------
-WIFI_SSID = "YOUR_WIFI"
-WIFI_PASS = "YOUR_PASS"
+WIFI_SSID = "tufts_eecs"
+WIFI_PASS = "foundedin1883"
 MQTT_HOST = "10.5.15.187"   # broker IP
 MQTT_PORT = 1883
 
 # ---------- Pins (change to match your wiring) ----------
 L_IN1, L_IN2 = 13, 12        # left drive motor (pins swapped to flip direction)
 R_IN1, R_IN2 = 14, 27        # right drive motor (pins swapped to flip direction)
-C_IN1, C_IN2 = 32, 33        # carousel motor (one-way)
-ENC_PIN = 34                 # single-channel encoder
-HOME_PIN = 35                # hall sensor at slot 0, active LOW (needs external 10k pullup)
-DOOR_PIN, GATE_PIN = 18, 19  # servos
+BUCKET_PIN = 32              # servo: spins the 4-bucket wheel over the hole
+BLOCK_PIN = 18               # servo: blocks / unblocks the hole under the bucket
+RELEASE_PIN = 19             # servo: holds / releases the marble onto the chute
 
 # ---------- Tuning ----------
 PWM_FREQ = 20000
 DRIVE_TIMEOUT_MS = 400
 
-COUNTS_PER_REV = 400         # encoder counts per full carousel turn (measure!)
 SLOTS = 4
-HOME_OFFSET = 0              # counts to assume when home edge fires
-FAST_DUTY, SLOW_DUTY = 0.80, 0.45
-SLOW_ZONE = 60               # counts before target to slow down
-BRAKE_ZONE = 12              # counts before target to brake (tune with loaded containers)
-CAROUSEL_TIMEOUT_MS = 8000
-SETTLE_MS = 150
+# Bucket servo angle (0..180) that centers each bucket over the hole (calibrate!)
+SLOT_ANGLES = (10, 65, 120, 175)
+BUCKET_HOME = SLOT_ANGLES[0]
+SERVO_MS_PER_DEG = 4         # estimated servo travel time (~0.15-0.2 s per 60 deg, with margin)
+SERVO_BASE_MS = 120          # extra settle time added to every bucket move
 
-DOOR_CLOSED, DOOR_OPEN = 0, 80       # degrees (calibrate)
-GATE_CLOSED, GATE_OPEN = 0, 80
-DOOR_OPEN_MS, DOOR_CLOSE_MS = 400, 250
-GATE_OPEN_MS, GATE_CLOSE_MS = 500, 250
+BLOCK_CLOSED, BLOCK_OPEN = 0, 90         # closed = covers hole (calibrate)
+RELEASE_CLOSED, RELEASE_OPEN = 0, 90     # closed = holds marble, open = dumps to chute
+BLOCK_OPEN_MS, BLOCK_CLOSE_MS = 400, 300       # time for marble to fall / blocker to re-cover
+RELEASE_OPEN_MS, RELEASE_CLOSE_MS = 500, 250   # time for marble to slide down chute
+
+# Override servo angles with values saved by calibrate.py (calib.json on the board)
+try:
+    with open("calib.json") as f:
+        _c = json.load(f)
+    SLOT_ANGLES = tuple(_c.get("slot_angles", SLOT_ANGLES))
+    BLOCK_CLOSED = _c.get("block_closed", BLOCK_CLOSED)
+    BLOCK_OPEN = _c.get("block_open", BLOCK_OPEN)
+    RELEASE_CLOSED = _c.get("release_closed", RELEASE_CLOSED)
+    RELEASE_OPEN = _c.get("release_open", RELEASE_OPEN)
+except Exception:
+    pass   # no calib.json yet -> use defaults above
 
 # ---------- Motors ----------
 def make_pwm(pin):
@@ -55,7 +64,6 @@ def make_pwm(pin):
 
 l1, l2 = make_pwm(L_IN1), make_pwm(L_IN2)
 r1, r2 = make_pwm(R_IN1), make_pwm(R_IN2)
-c1, c2 = make_pwm(C_IN1), make_pwm(C_IN2)
 
 def duty(x):
     return int(max(0.0, min(1.0, x)) * 65535)
@@ -72,52 +80,19 @@ def set_motor(a, b, s):
 def drive_stop():
     set_motor(l1, l2, 0); set_motor(r1, r2, 0)
 
-def carousel_run(d):
-    c1.duty_u16(duty(d)); c2.duty_u16(0)
-
-def carousel_coast():
-    c1.duty_u16(0); c2.duty_u16(0)
-
-def carousel_brake():
-    c1.duty_u16(65535); c2.duty_u16(65535)   # short the motor terminals
-
 # ---------- Servos ----------
 def make_servo(pin):
     return PWM(Pin(pin), freq=50)
 
 def servo_write(s, angle):
     # 0.5 ms .. 2.5 ms pulse in a 20 ms period
+    angle = max(0, min(180, angle))     # servos only travel 180 degrees
     us = 500 + (angle / 180.0) * 2000
     s.duty_u16(int(us / 20000 * 65535))
 
-door = make_servo(DOOR_PIN)
-gate = make_servo(GATE_PIN)
-
-# ---------- Encoder / home interrupts ----------
-enc_count = 0
-home_seen = False
-last_home_us = 0
-
-def on_enc(pin):
-    global enc_count
-    enc_count += 1
-
-def on_home(pin):
-    global enc_count, home_seen, last_home_us
-    now = time.ticks_us()
-    if time.ticks_diff(now, last_home_us) < 50000:   # debounce
-        return
-    last_home_us = now
-    enc_count = HOME_OFFSET     # re-zero every pass
-    home_seen = True
-
-enc = Pin(ENC_PIN, Pin.IN)
-home = Pin(HOME_PIN, Pin.IN)
-enc.irq(trigger=Pin.IRQ_RISING, handler=on_enc)
-home.irq(trigger=Pin.IRQ_FALLING, handler=on_home)
-
-def pos_counts():
-    return enc_count % COUNTS_PER_REV
+bucket = make_servo(BUCKET_PIN)
+block = make_servo(BLOCK_PIN)
+release = make_servo(RELEASE_PIN)
 
 # ---------- MQTT ----------
 client = None
@@ -132,91 +107,59 @@ def publish_status(evt, msg=None, **extra):
     except Exception as e:
         print("publish failed:", e)
 
-# ---------- Carousel state machine ----------
-C_IDLE, C_HOMING, C_MOVING, C_SETTLING = 0, 1, 2, 3
-c_state = C_IDLE
-c_target = 0
-c_slot = 0
-c_start = 0
-c_settle = 0
-carousel_ready = False   # homed at least once
-announce_ready = False   # publish slot_ready when settled
+# ---------- Servo sequencer ----------
+# Bucket servo: spins the 4-bucket wheel so the chosen color sits over the hole.
+# Block servo:  covers the hole while the wheel spins, opens to let one marble fall.
+# Release servo: catches the marble, then opens to send it down the chute.
+#
+# Drop sequence: block OPEN -> (marble falls onto release) -> block CLOSED
+#                -> release OPEN (marble down chute) -> release CLOSED -> "dropped"
+B_IDLE, B_MOVING = 0, 1
+b_state = B_IDLE
+b_slot = 0
+b_angle = None           # last commanded bucket angle (None = unknown)
+b_ms = 0
+b_wait = 0
 
-def start_homing():
-    global home_seen, c_state, c_start, announce_ready
-    home_seen = False
-    announce_ready = False
-    c_state = C_HOMING
-    c_start = time.ticks_ms()
-    carousel_run(SLOW_DUTY)
-
-def select_slot(slot):
-    global c_state, c_target, c_slot, c_start
-    if not carousel_ready:
-        publish_status("error", "carousel not homed"); return
-    if slot is None or slot < 0 or slot >= SLOTS:
-        publish_status("error", "bad slot"); return
-    c_slot = slot
-    c_target = (slot * (COUNTS_PER_REV // SLOTS)) % COUNTS_PER_REV
-    dist = (c_target - pos_counts()) % COUNTS_PER_REV
-    if dist <= 3 or dist >= COUNTS_PER_REV - 3:
-        publish_status("slot_ready", slot=c_slot)    # already aligned
-        return
-    c_state = C_MOVING
-    c_start = time.ticks_ms()
-
-def carousel_update():
-    global c_state, c_settle, carousel_ready, announce_ready
-    now = time.ticks_ms()
-
-    if c_state == C_HOMING:
-        if home_seen:
-            carousel_brake()
-            carousel_ready = True
-            c_state = C_SETTLING
-            c_settle = now
-            announce_ready = False
-        elif time.ticks_diff(now, c_start) > CAROUSEL_TIMEOUT_MS:
-            carousel_coast(); c_state = C_IDLE
-            publish_status("error", "homing timeout")
-
-    elif c_state == C_MOVING:
-        dist = (c_target - pos_counts()) % COUNTS_PER_REV
-        if dist <= BRAKE_ZONE or dist > COUNTS_PER_REV - 3:
-            carousel_brake()
-            c_state = C_SETTLING
-            c_settle = now
-            announce_ready = True
-        elif dist <= SLOW_ZONE:
-            carousel_run(SLOW_DUTY)
-        else:
-            carousel_run(FAST_DUTY)
-        if c_state == C_MOVING and time.ticks_diff(now, c_start) > CAROUSEL_TIMEOUT_MS:
-            carousel_coast(); c_state = C_IDLE
-            publish_status("error", "carousel timeout")
-
-    elif c_state == C_SETTLING:
-        if time.ticks_diff(now, c_settle) > SETTLE_MS:
-            carousel_coast()
-            c_state = C_IDLE
-            if announce_ready:
-                publish_status("slot_ready", slot=c_slot)
-                announce_ready = False
-
-# ---------- Dropper state machine ----------
-D_IDLE, D_DOOR_OPEN, D_DOOR_CLOSE, D_GATE_OPEN, D_GATE_CLOSE = 0, 1, 2, 3, 4
+D_IDLE, D_BLOCK_OPEN, D_BLOCK_CLOSE, D_REL_OPEN, D_REL_CLOSE = 0, 1, 2, 3, 4
 d_state = D_IDLE
 d_ms = 0
+
+def select_slot(slot):
+    global b_state, b_slot, b_angle, b_ms, b_wait
+    if slot is None or slot < 0 or slot >= SLOTS:
+        publish_status("error", "bad slot"); return
+    if d_state != D_IDLE:
+        publish_status("error", "drop busy"); return
+    target = SLOT_ANGLES[slot]
+    # unknown start position -> assume worst-case full sweep
+    travel = 180 if b_angle is None else abs(target - b_angle)
+    b_slot = slot
+    block_hole()                 # hole must be covered while the wheel turns
+    servo_write(bucket, target)
+    b_angle = target
+    b_wait = SERVO_BASE_MS + travel * SERVO_MS_PER_DEG
+    b_ms = time.ticks_ms()
+    b_state = B_MOVING
+
+def block_hole():
+    servo_write(block, BLOCK_CLOSED)
+
+def bucket_update():
+    global b_state
+    if b_state == B_MOVING and time.ticks_diff(time.ticks_ms(), b_ms) > b_wait:
+        b_state = B_IDLE
+        publish_status("slot_ready", slot=b_slot)
 
 def start_drop():
     global d_state, d_ms
     if d_state != D_IDLE:
         publish_status("error", "drop busy"); return
-    if c_state != C_IDLE:
-        publish_status("error", "carousel moving"); return
-    servo_write(gate, GATE_CLOSED)   # gate shut before door opens
-    servo_write(door, DOOR_OPEN)
-    d_state = D_DOOR_OPEN
+    if b_state != B_IDLE or b_angle is None:
+        publish_status("error", "bucket not ready"); return
+    servo_write(release, RELEASE_CLOSED)   # catcher shut before hole opens
+    servo_write(block, BLOCK_OPEN)
+    d_state = D_BLOCK_OPEN
     d_ms = time.ticks_ms()
 
 def dropper_update():
@@ -224,21 +167,21 @@ def dropper_update():
     if d_state == D_IDLE:
         return
     t = time.ticks_diff(time.ticks_ms(), d_ms)
-    if d_state == D_DOOR_OPEN and t > DOOR_OPEN_MS:
-        servo_write(door, DOOR_CLOSED); d_state = D_DOOR_CLOSE; d_ms = time.ticks_ms()
-    elif d_state == D_DOOR_CLOSE and t > DOOR_CLOSE_MS:
-        servo_write(gate, GATE_OPEN); d_state = D_GATE_OPEN; d_ms = time.ticks_ms()
-    elif d_state == D_GATE_OPEN and t > GATE_OPEN_MS:
-        servo_write(gate, GATE_CLOSED); d_state = D_GATE_CLOSE; d_ms = time.ticks_ms()
-    elif d_state == D_GATE_CLOSE and t > GATE_CLOSE_MS:
+    if d_state == D_BLOCK_OPEN and t > BLOCK_OPEN_MS:
+        servo_write(block, BLOCK_CLOSED); d_state = D_BLOCK_CLOSE; d_ms = time.ticks_ms()
+    elif d_state == D_BLOCK_CLOSE and t > BLOCK_CLOSE_MS:
+        servo_write(release, RELEASE_OPEN); d_state = D_REL_OPEN; d_ms = time.ticks_ms()
+    elif d_state == D_REL_OPEN and t > RELEASE_OPEN_MS:
+        servo_write(release, RELEASE_CLOSED); d_state = D_REL_CLOSE; d_ms = time.ticks_ms()
+    elif d_state == D_REL_CLOSE and t > RELEASE_CLOSE_MS:
         d_state = D_IDLE
-        publish_status("dropped")
+        publish_status("dropped", slot=b_slot)
 
 # ---------- Message handler ----------
 last_drive_ms = 0
 
 def on_message(topic, payload):
-    global last_drive_ms, c_state, d_state
+    global last_drive_ms, b_state, d_state
     try:
         d = json.loads(payload) if payload else {}
     except Exception:
@@ -255,10 +198,9 @@ def on_message(topic, payload):
         start_drop()
     elif t == "autobot/stop":
         drive_stop()
-        carousel_coast()
-        c_state = C_IDLE
-        servo_write(gate, GATE_CLOSED)
-        servo_write(door, DOOR_CLOSED)
+        servo_write(block, BLOCK_CLOSED)
+        servo_write(release, RELEASE_CLOSED)
+        b_state = B_IDLE
         d_state = D_IDLE
 
 # ---------- Connectivity ----------
@@ -284,9 +226,9 @@ def mqtt_connect():
 # ---------- Main ----------
 def main():
     global last_drive_ms
-    servo_write(door, DOOR_CLOSED)
-    servo_write(gate, GATE_CLOSED)
-    start_homing()          # homing runs even before WiFi is up
+    servo_write(block, BLOCK_CLOSED)
+    servo_write(release, RELEASE_CLOSED)
+    select_slot(0)          # park bucket wheel at slot 0 (works before WiFi is up)
 
     connected = False
     last_hb = time.ticks_ms()
@@ -294,7 +236,7 @@ def main():
 
     while True:
         # Always service hardware, even if the network is down
-        carousel_update()
+        bucket_update()
         dropper_update()
         if time.ticks_diff(time.ticks_ms(), last_drive_ms) > DRIVE_TIMEOUT_MS:
             drive_stop()    # watchdog
