@@ -72,6 +72,9 @@ REF_MARKERS = {0: ZONE_POS["A"], 1: ZONE_POS["B"], 3: ZONE_POS["C"],
                5: LOADING_DOCK}      # tag 5 = loading dock (optional; needs a tag with that ID)
 
 COLOR_TO_SLOT = {"red": 0, "blue": 1, "black": 2, "green": 3}   # bucket slot for each marble color
+# There are only 4 buckets, so WHITE has no bucket of its own: it rides in whichever bucket this mission doesn't
+# need (checked in this order). Load the white marbles into that bucket; the terminal says which one.
+WHITE_BUCKET_ORDER = ("black", "red", "blue", "green")
 
 GOAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal.json")
 
@@ -82,7 +85,7 @@ def load_goal_grid():
             grid = json.load(f)["goal_grid"]
     except (OSError, ValueError, KeyError) as e:
         raise SystemExit(f"Can't read goal grid from {GOAL_FILE} ({e!r}). Run read_goal.py first.")
-    missing = sorted({c for row in grid for c in row} - set(COLOR_TO_SLOT))
+    missing = sorted({c for row in grid for c in row} - set(COLOR_TO_SLOT) - {"white"})
     if missing:
         raise SystemExit(f"goal.json uses colors {missing} that aren't in COLOR_TO_SLOT {COLOR_TO_SLOT}")
     return grid
@@ -123,7 +126,11 @@ def on_message(c, u, msg):
     except Exception:
         return
     if msg.topic == TOPIC_DROP:
-        ev["drop_msg"] = data
+        if isinstance(data, dict):
+            print("drop message received:", data)
+            ev["drop_msg"] = data
+        else:
+            print("ignoring drop message (expected {\"A\": \"red\", ...}):", data)
     elif msg.topic == "autobot/status":
         e = data.get("evt")
         if e == "slot_ready": ev["slot"] = data.get("slot"); ev["slot_ready"] = True
@@ -306,6 +313,20 @@ def order_by_travel(stops, start):
         left.remove(n); out.append(n); p = n["pos"]
     return out
 
+def clean_drop_msg(msg):
+    """{"A": "red", "B": "white", ...} -> {zone: color} with only zones we have and colors we have a bucket for.
+    Case and spaces don't matter. Anything else is skipped with a warning instead of crashing the mission."""
+    out = {}
+    for z, c in msg.items():
+        z, c = str(z).strip().upper(), str(c).strip().lower()
+        if z not in ZONE_POS:
+            print(f"drop message: unknown zone '{z}' (have {sorted(ZONE_POS)}) -> ignored")
+        elif c not in COLOR_TO_SLOT and c != "white":
+            print(f"drop message: zone {z} wants '{c}' but there is no '{c}' bucket (have {sorted(COLOR_TO_SLOT)} + white) -> skipping zone {z}")
+        else:
+            out[z] = c
+    return out
+
 class Mission:
     def __init__(self):
         self.state, self.targets, self.i, self.phase, self.t0 = "IDLE", [], 0, "START", 0
@@ -324,9 +345,19 @@ class Mission:
         return False
 
     def build(self, drop_msg):
-        drops = [{"pos": (ZONE_POS[z][0] + ZONE_TRIM_CM[z][0], ZONE_POS[z][1] + ZONE_TRIM_CM[z][1]), "slot": COLOR_TO_SLOT[c], "name": f"zone{z}", "tol": ZONE_TOL_CM,
+        zone_colors = clean_drop_msg(drop_msg)
+        needed = set(zone_colors.values()) | {c for row in GOAL_GRID for c in row}
+        slot_of = dict(COLOR_TO_SLOT)
+        if "white" in needed:                              # white shares a bucket nobody else needs this mission
+            free = [c for c in WHITE_BUCKET_ORDER if c not in needed]
+            borrowed = free[0] if free else WHITE_BUCKET_ORDER[0]
+            slot_of["white"] = COLOR_TO_SLOT[borrowed]
+            if free: print(f"white marbles -> the {borrowed} bucket (slot {slot_of['white']}); load white there")
+            else: print(f"WARNING: all 4 bucket colors AND white are needed; white shares the {borrowed} bucket "
+                        f"(slot {slot_of['white']}) so the two colors will be mixed")
+        drops = [{"pos": (ZONE_POS[z][0] + ZONE_TRIM_CM[z][0], ZONE_POS[z][1] + ZONE_TRIM_CM[z][1]), "slot": slot_of[c], "name": f"zone{z}", "tol": ZONE_TOL_CM,
                   "heading": ZONE_HEADING}
-                 for z, c in drop_msg.items() if z in ZONE_POS]
+                 for z, c in zone_colors.items()]
         # Each zone = approach stop (in front of the zone, lined up) + a straight final leg onto the
         # zone at the required heading, so the robot never sweeps sideways across the floor tag.
         stops = []
@@ -338,7 +369,7 @@ class Mission:
             stops.append(dict(d, sel=False))         # carousel already selected at the approach stop
         # 3x3 drawing: approach in front of the platform, then park and let the arm aim each column.
         # Order (matches read_goal.py): column left->right, each column back->front (GOAL_GRID row 0 = back).
-        draws = [{"slot": COLOR_TO_SLOT[GOAL_GRID[r][c]], "col": c, "row": r} for c in range(3) for r in range(3)]
+        draws = [{"slot": slot_of[GOAL_GRID[r][c]], "col": c, "row": r} for c in range(3) for r in range(3)]
         def draw_pos(extra):
             d = DRAW_STANDOFF_CM + extra
             return (DRAW_CENTER[0] - d * math.cos(DRAW_HEADING) + DRAW_TRIM_CM[0],
