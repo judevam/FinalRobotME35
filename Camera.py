@@ -4,44 +4,69 @@
 # Arena coordinates: centimeters, origin = arena top-left, x right, y down
 # (same orientation as the camera image, so angles are clockwise-positive).
 #
-# Keys: g = fake "loaded" msg   d = fake drop msg   r = recalibrate   q = quit
+# Keys: f = flip image (cycle)   g = fake "loaded" msg   d = fake drop msg   r = recalibrate   q = quit
 #       z/x = Kp down/up   c/v = Kd down/up (live tuning, printed in terminal)
+#       t = test the 3x3 stage only (skip the zones)
 #       SPACE = emergency stop + reset mission (then press g, d to run again)
 
-import cv2, math, json, os, time
+import cv2, itertools, math, json, os, time
 import numpy as np
 import paho.mqtt.client as mqtt
 
 # =====================  CONFIG  =====================
 CAM_INDEX = 1
+CAM_EXPOSURE = None              # fixed shutter to stop auto-exposure "flashing" and motion blur. None = leave on auto.
+                                 # DirectShow uses log2 seconds: try -6 (bright room) .. -8 (dim); lower = darker image.
+TAG_MEMORY_S = 5.0               # floor tags don't move: keep using a tag this long after it was last detected
+TAG_SMOOTH = 0.2                 # 0..1 averaging of each floor tag's corners over time (lower = steadier)
+CAM_FLIP = None                  # fix a flipped image: None = as is, 1 = mirror left/right,
+                                 # 0 = upside-down mirror, -1 = rotate 180 deg. Press f to cycle live.
 BROKER_HOST, BROKER_PORT = "10.5.15.187", 1883
 TOPIC_LOADED = "team/loaded"     # TODO: RC bot's "fully loaded" topic
 TOPIC_DROP = "milan/drop"        # TODO: professor's topic
 
 ROBOT_ID = 2
 HEADING_OFFSET = 0.0             # rad; adjust if marker "up" isn't the robot's front
-DROP_OFFSET_CM = 0.0             # distance from marker center forward to the drop point
-                                 # (easiest: mount the marker centered over the drop tube)
+DROP_OFFSET_CM = 5.08            # distance from marker center forward to the drop point
+                                 # (dropper sticks out ~2 in in front of the tag; measure and tune)
 
 FT = 30.48
-DRIVE_ONLY = True                # True = test driving only: skip carousel/drop, just visit each stop
+DRIVE_ONLY = False               # True = test driving only: skip carousel/drop, just visit each stop
 
-# From the arena diagram (1 ft squares, centers). TODO: verify against the actual tape.
-ZONE_POS = {"A": (0.5 * FT, 0.5 * FT), "B": (0.5 * FT, 2.5 * FT), "C": (0.5 * FT, 4.5 * FT)}
-LOADING_DOCK = (3.5 * FT, 4.5 * FT)
+# Layout (cm, 213 x 152 arena; see arena_map.png): zones A/B/C on the EAST wall with A at the BOTTOM and C at
+# the TOP of the image; loading dock at the top center; 3x3 platform at the bottom center (in the dock's column,
+# on zone A's row). The robot sits west of the zones facing east. Positions come from the 1 ft tape squares
+# of the original diagram turned 180 degrees as the camera sees it. TODO: verify against the actual tape.
+ROTATE_180 = True
+ARENA_W, ARENA_H = 7 * FT, 5 * FT
+def arena_xy(x, y): return (ARENA_W - x, ARENA_H - y) if ROTATE_180 else (x, y)
+
+ZONE_POS = {"A": arena_xy(0.5 * FT, 0.5 * FT), "B": arena_xy(0.5 * FT, 2.5 * FT), "C": arena_xy(0.5 * FT, 4.5 * FT)}
+LOADING_DOCK = arena_xy(3.5 * FT, 4.5 * FT)
+# Per-zone correction added to the DROP TARGET only (the calibration still uses the tag positions above).
+# After a test drop: if the marble landed 3 cm west of the zone center, set (+3, 0) so the robot drops 3 cm
+# further east. Units cm, x east-positive, y south-positive (same as the arena coordinates).
+# x = -4: stop 4 cm west of the zone center (the robot was running too far into the zone). Tune per zone.
+ZONE_TRIM_CM = {"A": (-4.0, 0.0), "B": (-4.0, 0.0), "C": (-4.0, 0.0)}
 CELL_CM = 8.0                    # drawing platform cell size
-ARENA_W = 7 * FT
-DRAW_CENTER = (ARENA_W - 15, 15) # center of the 3x3 platform (top-right corner)
-DRAW_STOP = DRAW_CENTER          # TODO: where the robot parks for all 9 drawing drops
-DRAW_HEADING = -math.pi / 2      # TODO: heading while drawing (-pi/2 = facing north, toward the top wall)
+DRAW_CENTER = (LOADING_DOCK[0], ZONE_POS["A"][1])   # 3x3 platform: in the loading dock's column, on zone A's row
+# The robot parks north of the platform, facing south, and its ARM aims each column. Column 0 is the robot's
+# LEFT (the east side while facing south); each column is filled back->front, then the next column to the right.
+# Headings are in the image frame: pi/2 = facing down/south, -pi/2 = up/north, 0 = east, pi = west.
+DRAW_HEADING = math.pi / 2       # robot faces the platform from the north (the platform is against the south wall)
+DRAW_STANDOFF_CM = 35.0          # robot marker center -> platform center, along DRAW_HEADING (TUNE!)
+DRAW_TOL_CM = 4.0
+CALIB_OUTLIER_CM = 25.0          # a reference tag this far from where the fit puts it is ignored as an outlier
+DROP_TIMEOUT_S = 10.0            # gate stays open ~3 s (+ arm swing), so allow plenty of time
 
 # Reference tags lying flat at the CENTER of each tape square (tag id -> arena cm).
-# Calibration needs >= 4 points with no 3 in a line (A, B, C are collinear, so the dock
-# and drawing corner are needed too). Robot tag is ROBOT_ID (2), so don't reuse it here.
+# A full perspective fit needs 4 points with no 3 in a line (A, B, C are collinear, so tags 4 and 5 are both
+# needed for it); with fewer it uses the approximate fit. Robot tag is ROBOT_ID (2), so don't reuse it here.
 REF_MARKERS = {0: ZONE_POS["A"], 1: ZONE_POS["B"], 3: ZONE_POS["C"],
-               4: LOADING_DOCK, 5: (6.5 * FT, 0.5 * FT)}   # 4 and 5 are TODO: need a tag with that ID
+               4: DRAW_CENTER,       # tag 4 = drawing zone (center of the 3x3 platform)
+               5: LOADING_DOCK}      # tag 5 = loading dock (optional; needs a tag with that ID)
 
-COLOR_TO_SLOT = {"red": 0, "blue": 1, "black": 2, "green": 3}   # set after the RC bot loads
+COLOR_TO_SLOT = {"red": 0, "blue": 1, "black": 2, "green": 3}   # bucket slot for each marble color
 
 GOAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal.json")
 
@@ -61,7 +86,7 @@ GOAL_GRID = load_goal_grid()
 
 # Controller tuning
 ARRIVE_TOL_CM = 2.0              # default (drawing grid needs precision)
-ZONE_TOL_CM = 3.0               # drop zones are 30 cm squares, so there is slack
+ZONE_TOL_CM = 5.0               # drop zones are 30 cm squares, so there is a lot of slack
 ARRIVE_FRAMES = 5                # must stay inside tolerance this many frames before dropping
 TURN_IN_PLACE_RAD = math.radians(35)
 KV, MAX_V = 0.015, 0.7           # forward speed = KV * distance, capped
@@ -70,18 +95,19 @@ HEAD_KP, HEAD_KI, HEAD_KD = 0.6, 0.0, 0.2     # heading gains; tune live with ke
 HEAD_D_FILTER = 0.4              # 0..1 low-pass on the D term (lower = smoother but laggier)
 TURN_EXIT_RAD = math.radians(20) # hysteresis: stop turning in place once error is below this
 ALIGN_TOL_RAD = math.radians(8)  # heading tolerance when lining up at a zone
+STOP_TIMEOUT_S = 15.0            # if a stop can't settle in this long, drop anyway (stuck guard)
 ALIGN_PULSE_BELOW_RAD = math.radians(30)   # inside this, align by pulses instead of continuous spin
 ALIGN_PULSE_S = 0.08             # how long each corrective turn pulse lasts (shorter = finer steps)
 ALIGN_PAUSE_S = 0.25             # wait after each pulse so the camera sees the result before the next
 APPROACH_CM = 30.0               # zone approach point sits this far in front of the zone center
 APPROACH_TOL_CM = 6.0
-ZONE_HEADING = math.pi           # heading while dropping: pi = facing west (toward the wall)
+ZONE_HEADING = 0.0 if ROTATE_180 else math.pi   # heading while dropping: facing the zone wall (0 = east, pi = west)
 HEAD_I_MAX = 0.2                 # cap on the integral term's contribution (anti-windup)
 STEER_FREEZE_CM = 5.0            # inside this radius bearing is noisy, so stop steering and creep in
 MIN_PWR = 0.30                   # below this the wheels just stall (deadband)
 
 # =====================  MQTT  =====================
-ev = {"loaded": False, "drop_msg": None, "slot_ready": False, "dropped": False}
+ev = {"loaded": False, "drop_msg": None, "slot_ready": False, "slot": None, "dropped": False}
 
 def on_message(c, u, msg):
     if msg.topic == TOPIC_LOADED:
@@ -95,7 +121,7 @@ def on_message(c, u, msg):
         ev["drop_msg"] = data
     elif msg.topic == "autobot/status":
         e = data.get("evt")
-        if e == "slot_ready": ev["slot_ready"] = True
+        if e == "slot_ready": ev["slot"] = data.get("slot"); ev["slot_ready"] = True
         elif e == "dropped": ev["dropped"] = True
         elif e == "error": print("ESP error:", data)
 
@@ -108,8 +134,9 @@ client.loop_start()
 
 def send_drive(l, r): client.publish("autobot/drive", json.dumps({"l": round(l, 3), "r": round(r, 3)}))
 def send_select(slot): client.publish("autobot/select", json.dumps({"slot": slot}))
-def send_drop(ramp=None):   # ramp 0/1/2 = left/middle/right column; None = zone drop
+def send_drop(ramp=None):   # ramp 0/1/2 = left/middle/right column (arm aims it); None = zone drop
     client.publish("autobot/drop", json.dumps({} if ramp is None else {"ramp": ramp}))
+def send_arm(ramp): client.publish("autobot/arm", json.dumps({"ramp": ramp}))
 def send_stop(): client.publish("autobot/stop", "{}")
 
 # =====================  GEOMETRY  =====================
@@ -228,18 +255,44 @@ def control(pose, target, tol=ARRIVE_TOL_CM):
         l, r = v + w, v - w                          # positive err = turn clockwise (right)
     return max(-1, min(1, l)), max(-1, min(1, r)), False
 
-# =====================  MISSION  =====================
-def drawing_targets():
-    """All 9 drawing drops from one parked spot. The release servo aims the ramp at each column
-    (ramp 0/1/2 = left/middle/right); each column is filled back -> middle -> front."""
-    rows, cols = ("back", "middle", "front"), ("left", "middle", "right")
-    out = []
-    for c in range(3):
-        for r in range(3):
-            out.append({"pos": DRAW_STOP, "heading": DRAW_HEADING, "ramp": c,
-                        "slot": COLOR_TO_SLOT[GOAL_GRID[r][c]], "name": f"{rows[r]} {cols[c]}"})
-    return out
+def _residuals(ids, seen, H):
+    return {k: float(np.hypot(*(to_arena([seen[k].mean(axis=0)], H)[0] - np.float32(REF_MARKERS[k])))) for k in ids}
 
+def _four_in_general_position(pts):
+    """True if some 4 of the points have no 3 in a line (a homography needs that; A, B, C alone are collinear,
+    so it takes at least two more tags well off their line)."""
+    for quad in itertools.combinations(range(len(pts)), 4):
+        ok = True
+        for i, j, k in itertools.combinations(quad, 3):
+            a, b, c = pts[i], pts[j], pts[k]
+            longest = max(np.linalg.norm(b - a), np.linalg.norm(c - b), np.linalg.norm(c - a))
+            if abs((b - a)[0] * (c - a)[1] - (b - a)[1] * (c - a)[0]) / max(longest, 1e-6) < 20.0:   # shortest altitude < 20 cm
+                ok = False; break
+        if ok: return True
+    return False
+
+def calibrate(seen, vis):
+    """Pixel->arena map from the visible reference tags. Returns (H, tags_used, tags_ignored, mode).
+    1) Fit the stable scale+rotation+shift model and ignore any tag that disagrees by > CALIB_OUTLIER_CM
+       (a misplaced or misread tag), never going below 3 tags.
+    2) If the remaining tags allow it, upgrade to a full perspective fit."""
+    ids, dropped = list(vis), []
+    while True:
+        dst = np.float32([REF_MARKERS[k] for k in ids])
+        src = np.float32([seen[k].mean(axis=0) for k in ids])
+        H = similarity_H(src, dst)
+        err = _residuals(ids, seen, H)
+        worst = max(err, key=err.get)
+        if err[worst] <= CALIB_OUTLIER_CM or len(ids) <= 3: break
+        dropped.append(worst); ids.remove(worst)
+    mode = "approximate, assumes camera looks straight down"
+    if len(ids) >= 4 and _four_in_general_position(dst):
+        Hf, _ = cv2.findHomography(src, dst)
+        if Hf is not None and max(_residuals(ids, seen, Hf).values()) <= CALIB_OUTLIER_CM:
+            H, mode = Hf, "full perspective"
+    return H, ids, dropped, mode
+
+# =====================  MISSION  =====================
 def order_by_travel(stops, start):
     """Nearest-neighbour order starting from `start` (from the dock this gives C, B, A)."""
     left, out, p = list(stops), [], start
@@ -252,9 +305,21 @@ class Mission:
     def __init__(self):
         self.state, self.targets, self.i, self.phase, self.t0 = "IDLE", [], 0, "START", 0
         self.hold = 0                                    # consecutive frames inside tolerance
+        self.sel_t = 0.0                                 # when the last select was sent (for retries)
+        self.k, self.sub = 0, "SEL"                      # 3x3 progress: drop index + sub-phase
+        self.t_stop, self.force = 0.0, False             # when this stop began / stuck guard tripped
+
+    def slot_ready(self, t, now):
+        """True once the ESP reports the bucket wheel is on this target's slot.
+        MQTT is fire-and-forget, so if the confirmation hasn't come, re-send the select every 2 s."""
+        if ev["slot_ready"] and ev["slot"] == t["slot"]:
+            return True
+        if now - self.sel_t > 2.0:
+            send_select(t["slot"]); self.sel_t = now
+        return False
 
     def build(self, drop_msg):
-        drops = [{"pos": ZONE_POS[z], "slot": COLOR_TO_SLOT[c], "name": f"zone{z}", "tol": ZONE_TOL_CM,
+        drops = [{"pos": (ZONE_POS[z][0] + ZONE_TRIM_CM[z][0], ZONE_POS[z][1] + ZONE_TRIM_CM[z][1]), "slot": COLOR_TO_SLOT[c], "name": f"zone{z}", "tol": ZONE_TOL_CM,
                   "heading": ZONE_HEADING}
                  for z, c in drop_msg.items() if z in ZONE_POS]
         # Each zone = approach stop (in front of the zone, lined up) + a straight final leg onto the
@@ -266,10 +331,29 @@ class Mission:
             stops.append({"pos": (ax, ay), "slot": d["slot"], "name": d["name"] + "_approach",
                           "tol": APPROACH_TOL_CM, "heading": ZONE_HEADING, "approach": True})
             stops.append(dict(d, sel=False))         # carousel already selected at the approach stop
-        # drawing: park once, then fill column by column (left -> right, back -> front)
-        self.targets = stops + drawing_targets()
+        # 3x3 drawing: approach in front of the platform, then park and let the arm aim each column.
+        # Order (matches read_goal.py): column left->right, each column back->front (GOAL_GRID row 0 = back).
+        draws = [{"slot": COLOR_TO_SLOT[GOAL_GRID[r][c]], "col": c, "row": r} for c in range(3) for r in range(3)]
+        def draw_pos(extra):
+            d = DRAW_STANDOFF_CM + extra
+            return (DRAW_CENTER[0] - d * math.cos(DRAW_HEADING), DRAW_CENTER[1] - d * math.sin(DRAW_HEADING))
+        stops.append({"pos": draw_pos(APPROACH_CM), "slot": draws[0]["slot"], "name": "draw_approach",
+                      "tol": APPROACH_TOL_CM, "heading": DRAW_HEADING, "approach": True, "sel": False})
+        stops.append({"pos": draw_pos(0), "slot": draws[0]["slot"], "name": "draw", "tol": DRAW_TOL_CM,
+                      "heading": DRAW_HEADING, "drops": draws, "sel": False})
+        self.targets = stops
         self.i, self.phase = 0, "START"
         print("plan:", [(t["name"], t["slot"]) for t in self.targets])
+
+    def in_place(self, pose, t):
+        """Pre-drop check: still inside tolerance (and facing the right way) after settling?"""
+        if self.force: return True                       # stuck guard tripped: drop where we are
+        # Turning in place swings the dropper (it sits ahead of the wheels), so allow generous slack here
+        tol = t.get("tol", ARRIVE_TOL_CM) * 2.0
+        ok = math.hypot(pose[0] - t["pos"][0], pose[1] - t["pos"][1]) < tol
+        if "heading" in t:
+            ok = ok and abs(wrap(t["heading"] - pose[2])) < 2 * ALIGN_TOL_RAD
+        return ok
 
     def current_target(self):
         if self.state == "RUN" and self.i < len(self.targets): return self.targets[self.i]["pos"]
@@ -282,7 +366,7 @@ class Mission:
         if self.state == "IDLE":
             if ev["loaded"]: self.state = "WAIT_DROP"; print("loaded -> waiting for drop message")
         if self.state == "WAIT_DROP":
-            if ev["drop_msg"]: self.build(ev["drop_msg"]); self.state = "RUN"
+            if ev["drop_msg"] is not None: self.build(ev["drop_msg"]); self.state = "RUN"   # {} = no zones
             return 0, 0
         if self.state in ("IDLE", "DONE") or pose is None:
             return 0, 0
@@ -294,15 +378,28 @@ class Mission:
             if self.phase == "START":
                 if t.get("sel", True):
                     ev["slot_ready"] = False
-                    if not DRIVE_ONLY: send_select(t["slot"])   # carousel turns while we drive
-                self.phase, self.hold = "DRIVE", 0
+                    if not DRIVE_ONLY: send_select(t["slot"]); self.sel_t = now   # bucket wheel turns while we drive
+                self.phase, self.hold, self.k = "DRIVE", 0, 0
+                self.t_stop, self.force = now, False
+            # Stuck guard: never spend more than STOP_TIMEOUT_S trying to line up one stop
+            if self.phase in ("DRIVE", "ALIGN") and now - self.t_stop > STOP_TIMEOUT_S:
+                dist = math.hypot(pose[0] - t["pos"][0], pose[1] - t["pos"][1])
+                if t.get("approach"):
+                    print(f"{t['name']}: not settled after {STOP_TIMEOUT_S:.0f}s ({dist:.1f} cm off) -> moving on")
+                    self.i += 1; self.phase = "START"; return 0, 0
+                if not self.force:
+                    print(f"{t['name']}: not settled after {STOP_TIMEOUT_S:.0f}s ({dist:.1f} cm off) -> dropping anyway")
+                self.force = True
+                if "drops" in t: self.phase, self.sub = "MULTI", "SEL"
+                elif DRIVE_ONLY or self.slot_ready(t, now): self.phase, self.t0 = "SETTLE", now
+                return 0, 0
             if self.phase == "DRIVE":
                 l, r, arrived = control(pose, t["pos"], t.get("tol", ARRIVE_TOL_CM))
                 self.hold = self.hold + 1 if arrived else 0
                 if self.hold >= ARRIVE_FRAMES:
                     if "heading" in t:                   # must also face the right way
                         self.phase, self.hold = "ALIGN", 0
-                    elif ev["slot_ready"] or DRIVE_ONLY:
+                    elif DRIVE_ONLY or self.slot_ready(t, now):
                         self.phase, self.t0 = "SETTLE", now
                 return l, r
             if self.phase == "ALIGN":
@@ -311,7 +408,9 @@ class Mission:
                 if self.hold >= ARRIVE_FRAMES:
                     if t.get("approach"):                # lined up in front of the zone: now go in
                         self.i += 1; self.phase = "START"
-                    elif ev["slot_ready"] or DRIVE_ONLY:
+                    elif "drops" in t:                   # 3x3: arm-aimed multi-drop
+                        self.phase, self.sub = "MULTI", "SEL"
+                    elif DRIVE_ONLY or self.slot_ready(t, now):
                         self.phase, self.t0 = "SETTLE", now
                 return l, r
             if self.phase == "SETTLE":
@@ -322,17 +421,53 @@ class Mission:
                         self.i += 1; self.phase = "START"
                     return 0, 0
                 if now - self.t0 > 0.5:
-                    ev["dropped"] = False; send_drop(t.get("ramp")); self.phase, self.t0 = "DROPPING", now
+                    if not self.in_place(pose, t):       # drifted while settling: go correct it first
+                        self.phase, self.hold = "DRIVE", 0
+                        return 0, 0
+                    print(f"DROP {t['name']}: dropper at ({pose[0]:.1f},{pose[1]:.1f}) cm facing {math.degrees(pose[2]):.0f} deg, "
+                          f"target ({t['pos'][0]:.1f},{t['pos'][1]:.1f}), "
+                          f"error dx={pose[0] - t['pos'][0]:+.1f} dy={pose[1] - t['pos'][1]:+.1f} cm")
+                    ev["dropped"] = False; send_drop(); self.phase, self.t0 = "DROPPING", now
                 return 0, 0
             if self.phase == "DROPPING":
                 if ev["dropped"]:
                     print("dropped at", t["name"]); self.i += 1; self.phase = "START"
-                elif now - self.t0 > 6:
+                elif now - self.t0 > DROP_TIMEOUT_S:
                     print("drop timeout at", t["name"]); self.i += 1; self.phase = "START"
+                return 0, 0
+            if self.phase == "MULTI":
+                drops = t["drops"]
+                if DRIVE_ONLY:                         # drive test: just pause at the platform
+                    if now - self.t0 > 2.0 or self.sub == "SEL":
+                        if self.sub == "SEL": self.sub, self.t0 = "WAIT", now
+                        else: self.i += 1; self.phase = "START"
+                    return 0, 0
+                if self.k >= len(drops):
+                    send_arm(1)                        # stow the arm at center before driving off
+                    print("3x3 done"); self.i += 1; self.phase = "START"
+                    return 0, 0
+                d = drops[self.k]
+                if self.sub == "SEL":                  # 1) bucket wheel to the right color first
+                    ev["slot_ready"] = False; ev["dropped"] = False
+                    send_select(d["slot"]); self.sel_t = now
+                    self.sub, self.t0 = "WAITSLOT", now
+                elif self.sub == "WAITSLOT":
+                    if self.slot_ready(d, now): self.sub, self.t0 = "SETTLE", now
+                elif self.sub == "SETTLE":             # 2) robot still + in place, 3) arm aims, gate opens
+                    if now - self.t0 > (0.5 if self.k == 0 else 0.2):
+                        if not self.in_place(pose, t):
+                            self.phase, self.hold = "DRIVE", 0
+                            return 0, 0
+                        ev["dropped"] = False; send_drop(d["col"])
+                        self.sub, self.t0 = "DROPPING", now
+                elif self.sub == "DROPPING":
+                    if ev["dropped"] or now - self.t0 > DROP_TIMEOUT_S:
+                        if not ev["dropped"]: print(f"drop timeout col{d['col']} row{d['row']}")
+                        self.k += 1; self.sub = "SEL"
                 return 0, 0
 
         if self.state == "RETURN":
-            l, r, arrived = control(pose, LOADING_DOCK)
+            l, r, arrived = control(pose, LOADING_DOCK, ZONE_TOL_CM)
             if arrived:
                 if self.phase == "DRIVE": self.phase, self.t0 = "PHOTO", now
                 elif now - self.t0 > 1.0:
@@ -342,20 +477,48 @@ class Mission:
         return 0, 0
 
 # =====================  MAIN  =====================
+def open_camera():
+    """Try CAM_INDEX first, then the other indices, each with DirectShow, Media Foundation, default.
+    Returns an opened camera that delivers a frame, or exits with a helpful message."""
+    backends = [("DSHOW", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF), ("default", cv2.CAP_ANY)]
+    order = [CAM_INDEX] + [i for i in range(4) if i != CAM_INDEX]
+    for idx in order:
+        for name, be in backends:
+            cam = cv2.VideoCapture(idx, be)
+            if cam.isOpened():
+                ok, _ = cam.read()
+                if ok:
+                    print(f"camera opened: index {idx}, backend {name}"
+                          + ("" if idx == CAM_INDEX else f"  (set CAM_INDEX = {idx} to skip the search)"))
+                    return cam
+            cam.release()
+    raise SystemExit("No camera found. Close other apps using it (Zoom, Teams, Camera app, another "
+                     "Python run), check the USB cable, and check Windows camera privacy settings.")
+
 def main():
-    cam = cv2.VideoCapture(CAM_INDEX, cv2.CAP_DSHOW)       # drop CAP_DSHOW on Mac/Linux
+    global CAM_FLIP
+    cam = open_camera()
     cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))   # needed for 1080p @ 30fps
     cam.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
     cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
     cam.set(cv2.CAP_PROP_FPS, 30)
     cam.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     cam.set(cv2.CAP_PROP_AUTOFOCUS, 0)                     # lock focus so it doesn't hunt
+    if CAM_EXPOSURE is not None:
+        cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)          # DirectShow: 0.25 = manual exposure
+        cam.set(cv2.CAP_PROP_EXPOSURE, CAM_EXPOSURE)
 
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    # more forgiving detection: try more threshold sizes (glare/shadows), accept smaller or slightly bent squares
+    params.adaptiveThreshWinSizeMin, params.adaptiveThreshWinSizeMax, params.adaptiveThreshWinSizeStep = 3, 53, 6
+    params.minMarkerPerimeterRate = 0.02
+    params.polygonalApproxAccuracyRate = 0.05
     detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), params)
 
     H = Hinv = None
+    last_vis = None
+    tag_mem = {}                     # floor tag id -> {"c": smoothed corners (4x2 px), "t": last time seen}
     mission = Mission()
     log = open("drive_log.csv", "w")
     log.write("t,state,phase,x_cm,y_cm,heading_deg,target_x,target_y,left,right\n")
@@ -364,6 +527,7 @@ def main():
     while True:
         ok, frame = cam.read()
         if not ok: break
+        if CAM_FLIP is not None: frame = cv2.flip(frame, CAM_FLIP)
         raw = frame.copy()
         corners, ids, _ = detector.detectMarkers(frame)
         seen = {}
@@ -371,20 +535,31 @@ def main():
             cv2.aruco.drawDetectedMarkers(frame, corners, ids)
             seen = {int(i): c[0] for i, c in zip(ids.flatten(), corners)}
 
-        # Calibrate once >= 4 reference tags are visible (and not all in a line), then freeze
-        vis = [k for k in REF_MARKERS if k in seen]
-        if H is None and len(vis) >= 3:
-            dst = np.float32([REF_MARKERS[k] for k in vis])
-            src = np.float32([seen[k].mean(axis=0) for k in vis])
-            spread = np.linalg.svd(dst - dst.mean(axis=0), compute_uv=False)[1]
-            if len(vis) >= 4 and spread > 30:                # full perspective fit
-                H, _ = cv2.findHomography(src, dst)
-                print("calibrated (full perspective) with tags", vis)
-            else:                                            # only collinear tags (e.g. A,B,C): scale+rotation+shift
-                H = similarity_H(src, dst)
-                print("calibrated (approximate, assumes camera looks straight down) with tags", vis,
-                      "- add a tag off the A/B/C line and press r for full accuracy")
-            Hinv = np.linalg.inv(H)
+        # Calibrate from the reference tags. Keep re-fitting every frame until the mission starts (so moving
+        # a tag or the camera just works), then freeze it so the robot blocking a tag can't shift the map.
+        # Floor tags never move, so smooth them over time and keep using them for a few seconds after the last
+        # detection: a flicker of glare or exposure can't drop a tag out of the calibration for one frame.
+        now_t = time.time()
+        for k in REF_MARKERS:
+            if k in seen:
+                m = tag_mem.get(k)
+                if m is None or np.linalg.norm(m["c"].mean(axis=0) - seen[k].mean(axis=0)) > 40:   # new or moved tag
+                    tag_mem[k] = {"c": seen[k].astype(np.float32).copy(), "t": now_t}
+                else:
+                    m["c"] = (1 - TAG_SMOOTH) * m["c"] + TAG_SMOOTH * seen[k]; m["t"] = now_t
+        stable = {k: m["c"] for k, m in tag_mem.items() if now_t - m["t"] < TAG_MEMORY_S}
+        for k, c in stable.items():                          # yellow outline = remembered, not detected this frame
+            if k not in seen: cv2.polylines(frame, [c.astype(np.int32)], True, (0, 255, 255), 2)
+        vis = [k for k in REF_MARKERS if k in stable]
+        if (H is None or mission.state in ("IDLE", "WAIT_DROP")) and len(vis) >= 3:
+            H_new, used, dropped, mode = calibrate(stable, vis)
+            if H_new is not None:
+                H, Hinv = H_new, np.linalg.inv(H_new)
+                key_now = (tuple(used), tuple(dropped))
+                if key_now != last_vis:
+                    print(f"calibrated ({mode}) with tags {used}")
+                    if dropped: print(f"  ignoring tags {dropped}: they don't fit the others (wrong ID or position?)")
+                last_vis = key_now
 
         pose = None
         if H is not None and ROBOT_ID in seen:
@@ -406,6 +581,9 @@ def main():
                 q = to_arena([p], Hinv)[0].astype(int)
                 cv2.circle(frame, tuple(q), 8, (255, 0, 0), 2)
                 cv2.putText(frame, name, tuple(q + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 0), 2)
+            if not pose:                                     # say why there is no arrow
+                cv2.putText(frame, f"NO ROBOT POSE: robot tag {ROBOT_ID} not seen (tags seen: {sorted(seen)})",
+                            (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
             if pose:
                 q = to_arena([pose[:2]], Hinv)[0]
                 tip = to_arena([(pose[0] + 15 * math.cos(pose[2]), pose[1] + 15 * math.sin(pose[2]))], Hinv)[0]
@@ -422,7 +600,13 @@ def main():
         if key == ord("q"): break
         elif key == ord("g"): ev["loaded"] = True
         elif key == ord("d"): ev["drop_msg"] = {"A": "red", "B": "blue", "C": "green"}
-        elif key == ord("r"): H = Hinv = None
+        elif key == ord("t"): ev["loaded"] = True; ev["drop_msg"] = {}   # test: run ONLY the 3x3 stage
+        elif key == ord("r"): H = Hinv = None; last_vis = None; tag_mem.clear()
+        elif key == ord("f"):                              # cycle image flip, then recalibrate
+            order = [None, 1, 0, -1]
+            CAM_FLIP = order[(order.index(CAM_FLIP) + 1) % 4]
+            H = Hinv = None; last_vis = None; tag_mem.clear()
+            print("CAM_FLIP =", CAM_FLIP, "(set this in the config once it looks right)")
         elif key in (ord("z"), ord("x"), ord("c"), ord("v")):   # live PD tuning
             if key == ord("z"): heading_pid.kp = max(0.0, heading_pid.kp - 0.1)
             if key == ord("x"): heading_pid.kp += 0.1
@@ -431,7 +615,7 @@ def main():
             align_pid.kp, align_pid.kd = heading_pid.kp, heading_pid.kd
             print(f"Kp={heading_pid.kp:.2f}  Kd={heading_pid.kd:.2f}")
         elif key == ord(" "):                              # emergency stop + reset mission
-            send_stop(); mission = Mission(); ev.update(loaded=False, drop_msg=None)
+            send_stop(); mission = Mission(); ev.update(loaded=False, drop_msg=None, slot_ready=False, slot=None, dropped=False)
             print("STOP / mission reset")
 
     log.close()

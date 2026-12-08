@@ -9,7 +9,7 @@
 import json
 from machine import Pin, PWM
 
-BUCKET_PIN, BLOCK_PIN, RELEASE_PIN = 32, 18, 19   # keep in sync with autobot.py
+BUCKET_PIN, ARM_PIN, GATE_PIN = 5, 18, 19   # keep in sync with autobot.py
 
 def servo_write(s, angle):
     angle = max(0, min(180, angle))
@@ -18,8 +18,8 @@ def servo_write(s, angle):
 
 servos = {
     "bucket": PWM(Pin(BUCKET_PIN), freq=50),
-    "block": PWM(Pin(BLOCK_PIN), freq=50),
-    "release": PWM(Pin(RELEASE_PIN), freq=50),
+    "arm": PWM(Pin(ARM_PIN), freq=50),
+    "gate": PWM(Pin(GATE_PIN), freq=50),
 }
 
 # (label, servo, key in calib.json, index or None)
@@ -28,14 +28,14 @@ STEPS = [
     ("Bucket slot 1", "bucket", "slot_angles", 1),
     ("Bucket slot 2", "bucket", "slot_angles", 2),
     ("Bucket slot 3", "bucket", "slot_angles", 3),
-    ("BLOCK closed (covers hole)", "block", "block_closed", None),
-    ("BLOCK open (marble can fall)", "block", "block_open", None),
-    ("RELEASE closed (holds marble)", "release", "release_closed", None),
-    ("RELEASE open (marble slides to chute)", "release", "release_open", None),
-    ("RELEASE ramp LEFT column", "release", "ramp_angles", 0),
-    ("RELEASE ramp MIDDLE column", "release", "ramp_angles", 1),
-    ("RELEASE ramp RIGHT column", "release", "ramp_angles", 2),
+    ("GATE closed (covers hole)", "gate", "gate_closed", None),
+    ("GATE open (marble drops)", "gate", "gate_open", None),
+    ("ARM left column (3x3 column 0)", "arm", "arm_left", None),
+    ("ARM center column (3x3 column 1, also stowed position)", "arm", "arm_center", None),
+    ("ARM right column (3x3 column 2)", "arm", "arm_right", None),
 ]
+
+DEFAULTS = {"gate_closed": 0, "gate_open": 90, "arm_left": 50, "arm_center": 90, "arm_right": 130}
 
 def tune(label, name, start):
     s, a = servos[name], start
@@ -64,7 +64,7 @@ def run():
     cal.setdefault("slot_angles", [10, 65, 120, 175])
     cal.setdefault("ramp_angles", [60, 90, 120])
     for label, name, key, idx in STEPS:
-        cur = cal[key][idx] if idx is not None else cal.get(key, 0 if "closed" in key else 90)
+        cur = cal[key][idx] if idx is not None else cal.get(key, DEFAULTS.get(key, 90))
         v = tune(label, name, cur)
         if v is None:
             print("Aborted, nothing saved."); return

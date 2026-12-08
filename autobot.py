@@ -7,8 +7,8 @@
 # Topics:
 #   autobot/drive  {"l":-1..1,"r":-1..1}   wheel speeds (send ~20 Hz)
 #   autobot/select {"slot":0..3}           spin bucket wheel to slot (color)
-#   autobot/drop   {"ramp":0..2}           dispense one marble; ramp = left/middle/right column
-#                                          (omit ramp for zone drops: uses RELEASE_OPEN)
+#   autobot/drop   {} or {"ramp":0..2}     dispense one marble (ramp = aim the arm at left/middle/right 3x3 column)
+#   autobot/arm    {"ramp":0..2}           move the arm only (ramp 1 = stowed at center)
 #   autobot/stop   {}                      stop everything
 #   autobot/status events: hb, slot_ready, dropped, error
 
@@ -23,11 +23,11 @@ MQTT_HOST = "10.5.15.187"   # broker IP
 MQTT_PORT = 1883
 
 # ---------- Pins (change to match your wiring) ----------
-L_IN1, L_IN2 = 13, 12        # left drive motor (pins swapped to flip direction)
-R_IN1, R_IN2 = 14, 27        # right drive motor (pins swapped to flip direction)
-BUCKET_PIN = 32              # servo: spins the 4-bucket wheel over the hole
-BLOCK_PIN = 18               # servo: blocks / unblocks the hole under the bucket
-RELEASE_PIN = 19             # servo: holds / releases the marble onto the chute
+L_IN1, L_IN2 = 12, 13        # left drive motor (verified with wheel_test.py)
+R_IN1, R_IN2 = 14, 27        # right drive motor (verified with wheel_test.py)
+BUCKET_PIN = 5             # servo: spins the 4-bucket wheel over the hole
+ARM_PIN = 18                 # servo: arm that swings side to side to aim the marble
+GATE_PIN = 19                # servo: blocks the hole under the bucket / opens to release one marble
 
 # ---------- Tuning ----------
 PWM_FREQ = 20000
@@ -40,24 +40,25 @@ BUCKET_HOME = SLOT_ANGLES[0]
 SERVO_MS_PER_DEG = 4         # estimated servo travel time (~0.15-0.2 s per 60 deg, with margin)
 SERVO_BASE_MS = 120          # extra settle time added to every bucket move
 
-BLOCK_CLOSED, BLOCK_OPEN = 0, 90         # closed = covers hole (calibrate)
-RELEASE_CLOSED, RELEASE_OPEN = 0, 90     # closed = holds marble, open = dumps to chute
-RAMP_ANGLES = (60, 90, 120)              # release angle that aims the ramp at the left/middle/right column (calibrate)
-BLOCK_OPEN_MS, BLOCK_CLOSE_MS = 400, 300       # time for marble to fall / blocker to re-cover
-RELEASE_OPEN_MS, RELEASE_CLOSE_MS = 500, 250   # time for marble to slide down chute
+GATE_CLOSED, GATE_OPEN = 0, 90           # closed = covers hole, open = marble drops (calibrate)
+GATE_OPEN_MS, GATE_CLOSE_MS = 3000, 300 # gate stays open this long so the marble can leave / re-cover
+ARM_LEFT, ARM_CENTER, ARM_RIGHT = 50, 90, 130   # arm aim for 3x3 columns 0,1,2 (calibrate!)
+ARM_MS_PER_DEG = 4                      # arm travel time estimate
+ARM_BASE_MS = 120                       # extra settle time after the arm moves
 
 # Override servo angles with values saved by calibrate.py (calib.json on the board)
 try:
     with open("calib.json") as f:
         _c = json.load(f)
     SLOT_ANGLES = tuple(_c.get("slot_angles", SLOT_ANGLES))
-    BLOCK_CLOSED = _c.get("block_closed", BLOCK_CLOSED)
-    BLOCK_OPEN = _c.get("block_open", BLOCK_OPEN)
-    RELEASE_CLOSED = _c.get("release_closed", RELEASE_CLOSED)
-    RELEASE_OPEN = _c.get("release_open", RELEASE_OPEN)
-    RAMP_ANGLES = tuple(_c.get("ramp_angles", RAMP_ANGLES))
+    GATE_CLOSED = _c.get("gate_closed", GATE_CLOSED)
+    GATE_OPEN = _c.get("gate_open", GATE_OPEN)
+    ARM_LEFT = _c.get("arm_left", ARM_LEFT)
+    ARM_CENTER = _c.get("arm_center", ARM_CENTER)
+    ARM_RIGHT = _c.get("arm_right", ARM_RIGHT)
 except Exception:
     pass   # no calib.json yet -> use defaults above
+ARM_ANGLES = (ARM_LEFT, ARM_CENTER, ARM_RIGHT)   # indexed by 3x3 column
 
 # ---------- Motors ----------
 def make_pwm(pin):
@@ -94,8 +95,8 @@ def servo_write(s, angle):
     s.duty_u16(int(us / 20000 * 65535))
 
 bucket = make_servo(BUCKET_PIN)
-block = make_servo(BLOCK_PIN)
-release = make_servo(RELEASE_PIN)
+arm = make_servo(ARM_PIN)
+gate = make_servo(GATE_PIN)
 
 # ---------- MQTT ----------
 client = None
@@ -111,12 +112,12 @@ def publish_status(evt, msg=None, **extra):
         print("publish failed:", e)
 
 # ---------- Servo sequencer ----------
-# Bucket servo: spins the 4-bucket wheel so the chosen color sits over the hole.
-# Block servo:  covers the hole while the wheel spins, opens to let one marble fall.
-# Release servo: catches the marble, then opens to send it down the chute.
+# Bucket servo (BUCKET_PIN): spins the 4-bucket wheel so the chosen color sits over the hole.
+# Gate servo   (GATE_PIN):   covers the hole while the wheel spins; opens to let one marble fall.
+# Arm servo    (ARM_PIN):    swings side to side to aim at a 3x3 column (only used for the 3x3).
 #
-# Drop sequence: block OPEN -> (marble falls onto release) -> block CLOSED
-#                -> release OPEN (marble down chute) -> release CLOSED -> "dropped"
+# Zone drop:   select slot (bucket moves first) -> slot_ready -> drop: gate OPEN, wait, gate CLOSED -> "dropped"
+# 3x3 drop:    same, but drop {"ramp":0..2} swings the arm to that column first, then opens the gate.
 B_IDLE, B_MOVING = 0, 1
 b_state = B_IDLE
 b_slot = 0
@@ -124,10 +125,11 @@ b_angle = None           # last commanded bucket angle (None = unknown)
 b_ms = 0
 b_wait = 0
 
-D_IDLE, D_BLOCK_OPEN, D_BLOCK_CLOSE, D_REL_OPEN, D_REL_CLOSE = 0, 1, 2, 3, 4
+D_IDLE, D_AIM, D_GATE_OPEN, D_GATE_CLOSE = 0, 1, 2, 3
 d_state = D_IDLE
 d_ms = 0
-d_open = RELEASE_OPEN    # release angle for the current drop (RELEASE_OPEN or a ramp angle)
+d_wait = 0
+arm_angle = None         # last commanded arm angle (None = unknown)
 
 def select_slot(slot):
     global b_state, b_slot, b_angle, b_ms, b_wait
@@ -139,15 +141,12 @@ def select_slot(slot):
     # unknown start position -> assume worst-case full sweep
     travel = 180 if b_angle is None else abs(target - b_angle)
     b_slot = slot
-    block_hole()                 # hole must be covered while the wheel turns
+    servo_write(gate, GATE_CLOSED)   # hole must be covered while the wheel turns
     servo_write(bucket, target)
     b_angle = target
     b_wait = SERVO_BASE_MS + travel * SERVO_MS_PER_DEG
     b_ms = time.ticks_ms()
     b_state = B_MOVING
-
-def block_hole():
-    servo_write(block, BLOCK_CLOSED)
 
 def bucket_update():
     global b_state
@@ -155,35 +154,51 @@ def bucket_update():
         b_state = B_IDLE
         publish_status("slot_ready", slot=b_slot)
 
-def start_drop(ramp=None):
-    global d_state, d_ms, d_open
+def arm_target(msg):
+    """Arm angle from {"ramp":0..2} or {"angle":0..180}; None if the message has neither."""
+    if "ramp" in msg:
+        c = int(msg["ramp"])
+        if c < 0 or c >= len(ARM_ANGLES):
+            raise ValueError("bad ramp")
+        return ARM_ANGLES[c]
+    if "angle" in msg:
+        return max(0, min(180, float(msg["angle"])))
+    return None
+
+def move_arm(target):
+    """Command the arm and return how long (ms) it needs to get there."""
+    global arm_angle
+    travel = 180 if arm_angle is None else abs(target - arm_angle)
+    servo_write(arm, target)
+    arm_angle = target
+    return ARM_BASE_MS + travel * ARM_MS_PER_DEG
+
+def start_drop(target=None):
+    """Bucket must already be on its slot. target = arm angle for 3x3 drops; None = leave the arm alone."""
+    global d_state, d_ms, d_wait
     if d_state != D_IDLE:
         publish_status("error", "drop busy"); return
     if b_state != B_IDLE or b_angle is None:
         publish_status("error", "bucket not ready"); return
-    if ramp is None:
-        d_open = RELEASE_OPEN                  # zone drop: normal chute
-    elif ramp in (0, 1, 2):
-        d_open = RAMP_ANGLES[ramp]             # drawing: aim the ramp at this column
-    else:
-        publish_status("error", "bad ramp"); return
-    servo_write(release, RELEASE_CLOSED)   # catcher shut before hole opens
-    servo_write(block, BLOCK_OPEN)
-    d_state = D_BLOCK_OPEN
     d_ms = time.ticks_ms()
+    if target is None:                      # zone drop: just open the gate
+        servo_write(gate, GATE_OPEN)
+        d_state = D_GATE_OPEN
+    else:                                   # 3x3 drop: aim first, gate opens after the arm settles
+        servo_write(gate, GATE_CLOSED)
+        d_wait = move_arm(target)
+        d_state = D_AIM
 
 def dropper_update():
     global d_state, d_ms
     if d_state == D_IDLE:
         return
     t = time.ticks_diff(time.ticks_ms(), d_ms)
-    if d_state == D_BLOCK_OPEN and t > BLOCK_OPEN_MS:
-        servo_write(block, BLOCK_CLOSED); d_state = D_BLOCK_CLOSE; d_ms = time.ticks_ms()
-    elif d_state == D_BLOCK_CLOSE and t > BLOCK_CLOSE_MS:
-        servo_write(release, d_open); d_state = D_REL_OPEN; d_ms = time.ticks_ms()
-    elif d_state == D_REL_OPEN and t > RELEASE_OPEN_MS:
-        servo_write(release, RELEASE_CLOSED); d_state = D_REL_CLOSE; d_ms = time.ticks_ms()
-    elif d_state == D_REL_CLOSE and t > RELEASE_CLOSE_MS:
+    if d_state == D_AIM and t > d_wait:
+        servo_write(gate, GATE_OPEN); d_state = D_GATE_OPEN; d_ms = time.ticks_ms()
+    elif d_state == D_GATE_OPEN and t > GATE_OPEN_MS:
+        servo_write(gate, GATE_CLOSED); d_state = D_GATE_CLOSE; d_ms = time.ticks_ms()
+    elif d_state == D_GATE_CLOSE and t > GATE_CLOSE_MS:
         d_state = D_IDLE
         publish_status("dropped", slot=b_slot)
 
@@ -205,11 +220,20 @@ def on_message(topic, payload):
     elif t == "autobot/select":
         select_slot(d.get("slot"))
     elif t == "autobot/drop":
-        start_drop(d.get("ramp"))
+        try:
+            start_drop(arm_target(d))
+        except Exception:
+            publish_status("error", "bad arm target")
+    elif t == "autobot/arm":                 # move the arm only (e.g. stow at center after the 3x3)
+        try:
+            tgt = arm_target(d)
+            if tgt is not None and d_state == D_IDLE:
+                move_arm(tgt)
+        except Exception:
+            publish_status("error", "bad arm target")
     elif t == "autobot/stop":
         drive_stop()
-        servo_write(block, BLOCK_CLOSED)
-        servo_write(release, RELEASE_CLOSED)
+        servo_write(gate, GATE_CLOSED)
         b_state = B_IDLE
         d_state = D_IDLE
 
@@ -229,15 +253,15 @@ def mqtt_connect():
     client = MQTTClient("autobot", MQTT_HOST, port=MQTT_PORT, keepalive=30)
     client.set_callback(on_message)
     client.connect()
-    for t in (b"autobot/drive", b"autobot/select", b"autobot/drop", b"autobot/stop"):
+    for t in (b"autobot/drive", b"autobot/select", b"autobot/drop", b"autobot/arm", b"autobot/stop"):
         client.subscribe(t)
     print("MQTT connected")
 
 # ---------- Main ----------
 def main():
     global last_drive_ms
-    servo_write(block, BLOCK_CLOSED)
-    servo_write(release, RELEASE_CLOSED)
+    servo_write(gate, GATE_CLOSED)
+    move_arm(ARM_CENTER)
     select_slot(0)          # park bucket wheel at slot 0 (works before WiFi is up)
 
     connected = False
@@ -275,3 +299,4 @@ def main():
         time.sleep_ms(2)
 
 main()
+
