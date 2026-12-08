@@ -62,6 +62,7 @@ def run():
     except Exception:
         cal = {}
     cal.setdefault("slot_angles", [10, 65, 120, 175])
+    cal.setdefault("ramp_angles", [60, 90, 120])
     for label, name, key, idx in STEPS:
         cur = cal[key][idx] if idx is not None else cal.get(key, DEFAULTS.get(key, 90))
         v = tune(label, name, cur)
