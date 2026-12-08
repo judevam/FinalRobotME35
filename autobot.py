@@ -41,10 +41,13 @@ SERVO_MS_PER_DEG = 4         # estimated servo travel time (~0.15-0.2 s per 60 d
 SERVO_BASE_MS = 120          # extra settle time added to every bucket move
 
 GATE_CLOSED, GATE_OPEN = 0, 90           # closed = covers hole, open = marble drops (calibrate)
-GATE_OPEN_MS, GATE_CLOSE_MS = 3000, 300 # gate stays open this long so the marble can leave / re-cover
+GATE_OPEN_MS, GATE_CLOSE_MS = 1000, 300 # gate stays open this long so the marble can leave / re-cover (tuned)
 ARM_LEFT, ARM_CENTER, ARM_RIGHT = 50, 90, 130   # arm aim for 3x3 columns 0,1,2 (calibrate!)
 ARM_MS_PER_DEG = 4                      # arm travel time estimate
 ARM_BASE_MS = 120                       # extra settle time after the arm moves
+ARM_SETTLE_MS = 1200                    # 3x3 drops: arm sits still this long on its column BEFORE the gate opens (tuned)
+ARM_HOLD_MS = 2000                      # 3x3 drops: arm stays on the column this long AFTER the gate closes (tuned)
+                                        # (marble must clear the ramp before the arm moves to the next column)
 
 # Override servo angles with values saved by calibrate.py (calib.json on the board)
 try:
@@ -129,6 +132,7 @@ D_IDLE, D_AIM, D_GATE_OPEN, D_GATE_CLOSE = 0, 1, 2, 3
 d_state = D_IDLE
 d_ms = 0
 d_wait = 0
+d_arm = False            # this drop uses the arm (3x3), so it also holds the arm in place afterwards
 arm_angle = None         # last commanded arm angle (None = unknown)
 
 def select_slot(slot):
@@ -175,18 +179,19 @@ def move_arm(target):
 
 def start_drop(target=None):
     """Bucket must already be on its slot. target = arm angle for 3x3 drops; None = leave the arm alone."""
-    global d_state, d_ms, d_wait
+    global d_state, d_ms, d_wait, d_arm
     if d_state != D_IDLE:
         publish_status("error", "drop busy"); return
     if b_state != B_IDLE or b_angle is None:
         publish_status("error", "bucket not ready"); return
     d_ms = time.ticks_ms()
+    d_arm = target is not None
     if target is None:                      # zone drop: just open the gate
         servo_write(gate, GATE_OPEN)
         d_state = D_GATE_OPEN
     else:                                   # 3x3 drop: aim first, gate opens after the arm settles
         servo_write(gate, GATE_CLOSED)
-        d_wait = move_arm(target)
+        d_wait = move_arm(target) + ARM_SETTLE_MS     # travel time + extra time to stop wobbling
         d_state = D_AIM
 
 def dropper_update():
@@ -198,7 +203,7 @@ def dropper_update():
         servo_write(gate, GATE_OPEN); d_state = D_GATE_OPEN; d_ms = time.ticks_ms()
     elif d_state == D_GATE_OPEN and t > GATE_OPEN_MS:
         servo_write(gate, GATE_CLOSED); d_state = D_GATE_CLOSE; d_ms = time.ticks_ms()
-    elif d_state == D_GATE_CLOSE and t > GATE_CLOSE_MS:
+    elif d_state == D_GATE_CLOSE and t > GATE_CLOSE_MS + (ARM_HOLD_MS if d_arm else 0):
         d_state = D_IDLE
         publish_status("dropped", slot=b_slot)
 

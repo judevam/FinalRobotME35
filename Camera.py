@@ -54,10 +54,15 @@ DRAW_CENTER = (LOADING_DOCK[0], ZONE_POS["A"][1])   # 3x3 platform: in the loadi
 # LEFT (the east side while facing south); each column is filled back->front, then the next column to the right.
 # Headings are in the image frame: pi/2 = facing down/south, -pi/2 = up/north, 0 = east, pi = west.
 DRAW_HEADING = math.pi / 2       # robot faces the platform from the north (the platform is against the south wall)
-DRAW_STANDOFF_CM = 35.0          # robot marker center -> platform center, along DRAW_HEADING (TUNE!)
+DRAW_STANDOFF_CM = 20.5          # robot marker center -> platform center, along DRAW_HEADING (was 35, then 23; +1 inch closer)
+# Nudge for the whole 3x3 drawing: (dx, dy) cm added to the parking spot, x east-positive, y south-positive.
+# The robot faces south, so its LEFT is east (+x). Drawing too far to the robot's left -> negative dx (west);
+# too far to its right -> positive dx. Drawing too far toward the grid's back (south) -> negative dy.
+DRAW_TRIM_CM = (-2.0, 0.0)
 DRAW_TOL_CM = 4.0
 CALIB_OUTLIER_CM = 25.0          # a reference tag this far from where the fit puts it is ignored as an outlier
-DROP_TIMEOUT_S = 10.0            # gate stays open ~3 s (+ arm swing), so allow plenty of time
+POST_DROP_WAIT_S = 3.0           # stay put this long after a drop so the marble finishes rolling down the chute
+DROP_TIMEOUT_S = 10.0            # longest drop is a 3x3 one: aim + 1.2 s settle + 1 s gate + 2 s arm hold = ~5 s, so 10 s is safe slack
 
 # Reference tags lying flat at the CENTER of each tape square (tag id -> arena cm).
 # A full perspective fit needs 4 points with no 3 in a line (A, B, C are collinear, so tags 4 and 5 are both
@@ -336,7 +341,8 @@ class Mission:
         draws = [{"slot": COLOR_TO_SLOT[GOAL_GRID[r][c]], "col": c, "row": r} for c in range(3) for r in range(3)]
         def draw_pos(extra):
             d = DRAW_STANDOFF_CM + extra
-            return (DRAW_CENTER[0] - d * math.cos(DRAW_HEADING), DRAW_CENTER[1] - d * math.sin(DRAW_HEADING))
+            return (DRAW_CENTER[0] - d * math.cos(DRAW_HEADING) + DRAW_TRIM_CM[0],
+                    DRAW_CENTER[1] - d * math.sin(DRAW_HEADING) + DRAW_TRIM_CM[1])
         stops.append({"pos": draw_pos(APPROACH_CM), "slot": draws[0]["slot"], "name": "draw_approach",
                       "tol": APPROACH_TOL_CM, "heading": DRAW_HEADING, "approach": True, "sel": False})
         stops.append({"pos": draw_pos(0), "slot": draws[0]["slot"], "name": "draw", "tol": DRAW_TOL_CM,
@@ -431,9 +437,12 @@ class Mission:
                 return 0, 0
             if self.phase == "DROPPING":
                 if ev["dropped"]:
-                    print("dropped at", t["name"]); self.i += 1; self.phase = "START"
+                    print("dropped at", t["name"]); self.phase, self.t0 = "CHUTE_WAIT", now
                 elif now - self.t0 > DROP_TIMEOUT_S:
-                    print("drop timeout at", t["name"]); self.i += 1; self.phase = "START"
+                    print("drop timeout at", t["name"]); self.phase, self.t0 = "CHUTE_WAIT", now
+                return 0, 0
+            if self.phase == "CHUTE_WAIT":             # hold still until the marble has left the chute
+                if now - self.t0 > POST_DROP_WAIT_S: self.i += 1; self.phase = "START"
                 return 0, 0
             if self.phase == "MULTI":
                 drops = t["drops"]
@@ -443,6 +452,8 @@ class Mission:
                         else: self.i += 1; self.phase = "START"
                     return 0, 0
                 if self.k >= len(drops):
+                    if self.sub != "CHUTE_WAIT": self.sub, self.t0 = "CHUTE_WAIT", now
+                    if now - self.t0 < POST_DROP_WAIT_S: return 0, 0   # last marble still on the ramp
                     send_arm(1)                        # stow the arm at center before driving off
                     print("3x3 done"); self.i += 1; self.phase = "START"
                     return 0, 0
