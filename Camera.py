@@ -23,7 +23,7 @@ CAM_FLIP = None                  # fix a flipped image: None = as is, 1 = mirror
                                  # 0 = upside-down mirror, -1 = rotate 180 deg. Press f to cycle live.
 BROKER_HOST, BROKER_PORT = "10.5.15.187", 1883
 TOPIC_LOADED = "team/loaded"     # TODO: RC bot's "fully loaded" topic
-TOPIC_DROP = "milan/drop"        # TODO: professor's topic
+TOPIC_DROP = "milan/drop"        # <-- CHANGE ME: topic of the zone-color message {"A": color, "B": color, "C": color}
 
 ROBOT_ID = 2
 HEADING_OFFSET = 0.0             # rad; adjust if marker "up" isn't the robot's front
@@ -72,9 +72,7 @@ REF_MARKERS = {0: ZONE_POS["A"], 1: ZONE_POS["B"], 3: ZONE_POS["C"],
                5: LOADING_DOCK}      # tag 5 = loading dock (optional; needs a tag with that ID)
 
 COLOR_TO_SLOT = {"red": 0, "blue": 1, "black": 2, "green": 3}   # bucket slot for each marble color
-# There are only 4 buckets, so WHITE has no bucket of its own: it rides in whichever bucket this mission doesn't
-# need (checked in this order). Load the white marbles into that bucket; the terminal says which one.
-WHITE_BUCKET_ORDER = ("black", "red", "blue", "green")
+COLOR_ALIASES = {"white": "black"}   # message color -> our bucket color (white marbles are in the black bucket for now)
 
 GOAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal.json")
 
@@ -117,6 +115,27 @@ MIN_PWR = 0.30                   # below this the wheels just stall (deadband)
 # =====================  MQTT  =====================
 ev = {"loaded": False, "drop_msg": None, "slot_ready": False, "slot": None, "dropped": False}
 
+def parse_zone_colors(data):
+    """Zone-color message {"A": "red", ...} -> {zone: bucket slot}. Never raises.
+    Returns None for a message that isn't a {zone: color} dict; skips (with a warning) any zone
+    or color we don't know, so the other zones still run."""
+    if not isinstance(data, dict):
+        print(f'zone message ignored: expected {{"A": color, ...}}, got {data!r}')
+        return None
+    out, shown = {}, []
+    for z, c in data.items():
+        zone, color = str(z).strip().upper(), str(c).strip().lower()
+        bucket_color = COLOR_ALIASES.get(color, color)
+        if zone not in ZONE_POS:
+            print(f"zone message: unknown zone {z!r} skipped"); continue
+        if bucket_color not in COLOR_TO_SLOT:
+            print(f"zone message: no bucket for color {c!r} (zone {zone}) -> skipped"); continue
+        out[zone] = COLOR_TO_SLOT[bucket_color]
+        alias = f"->{bucket_color}" if bucket_color != color else ""
+        shown.append(f"{zone}={color}{alias}(slot {out[zone]})")
+    print("zones:", "  ".join(shown) if shown else "none")
+    return out
+
 def on_message(c, u, msg):
     if msg.topic == TOPIC_LOADED:
         ev["loaded"] = True
@@ -126,11 +145,9 @@ def on_message(c, u, msg):
     except Exception:
         return
     if msg.topic == TOPIC_DROP:
-        if isinstance(data, dict):
-            print("drop message received:", data)
-            ev["drop_msg"] = data
-        else:
-            print("ignoring drop message (expected {\"A\": \"red\", ...}):", data)
+        zones = parse_zone_colors(data)
+        if zones is not None:                  # a bad message is ignored; keep waiting for a good one
+            ev["drop_msg"] = zones
     elif msg.topic == "autobot/status":
         e = data.get("evt")
         if e == "slot_ready": ev["slot"] = data.get("slot"); ev["slot_ready"] = True
@@ -313,20 +330,6 @@ def order_by_travel(stops, start):
         left.remove(n); out.append(n); p = n["pos"]
     return out
 
-def clean_drop_msg(msg):
-    """{"A": "red", "B": "white", ...} -> {zone: color} with only zones we have and colors we have a bucket for.
-    Case and spaces don't matter. Anything else is skipped with a warning instead of crashing the mission."""
-    out = {}
-    for z, c in msg.items():
-        z, c = str(z).strip().upper(), str(c).strip().lower()
-        if z not in ZONE_POS:
-            print(f"drop message: unknown zone '{z}' (have {sorted(ZONE_POS)}) -> ignored")
-        elif c not in COLOR_TO_SLOT and c != "white":
-            print(f"drop message: zone {z} wants '{c}' but there is no '{c}' bucket (have {sorted(COLOR_TO_SLOT)} + white) -> skipping zone {z}")
-        else:
-            out[z] = c
-    return out
-
 class Mission:
     def __init__(self):
         self.state, self.targets, self.i, self.phase, self.t0 = "IDLE", [], 0, "START", 0
@@ -345,19 +348,11 @@ class Mission:
         return False
 
     def build(self, drop_msg):
-        zone_colors = clean_drop_msg(drop_msg)
-        needed = set(zone_colors.values()) | {c for row in GOAL_GRID for c in row}
-        slot_of = dict(COLOR_TO_SLOT)
-        if "white" in needed:                              # white shares a bucket nobody else needs this mission
-            free = [c for c in WHITE_BUCKET_ORDER if c not in needed]
-            borrowed = free[0] if free else WHITE_BUCKET_ORDER[0]
-            slot_of["white"] = COLOR_TO_SLOT[borrowed]
-            if free: print(f"white marbles -> the {borrowed} bucket (slot {slot_of['white']}); load white there")
-            else: print(f"WARNING: all 4 bucket colors AND white are needed; white shares the {borrowed} bucket "
-                        f"(slot {slot_of['white']}) so the two colors will be mixed")
-        drops = [{"pos": (ZONE_POS[z][0] + ZONE_TRIM_CM[z][0], ZONE_POS[z][1] + ZONE_TRIM_CM[z][1]), "slot": slot_of[c], "name": f"zone{z}", "tol": ZONE_TOL_CM,
+        """drop_msg = {zone: bucket slot} from parse_zone_colors()."""
+        slot_of = {**COLOR_TO_SLOT, **{c: COLOR_TO_SLOT[b] for c, b in COLOR_ALIASES.items()}}   # for the goal-grid draws
+        drops = [{"pos": (ZONE_POS[z][0] + ZONE_TRIM_CM[z][0], ZONE_POS[z][1] + ZONE_TRIM_CM[z][1]), "slot": s, "name": f"zone{z}", "tol": ZONE_TOL_CM,
                   "heading": ZONE_HEADING}
-                 for z, c in zone_colors.items()]
+                 for z, s in drop_msg.items() if z in ZONE_POS]
         # Each zone = approach stop (in front of the zone, lined up) + a straight final leg onto the
         # zone at the required heading, so the robot never sweeps sideways across the floor tag.
         stops = []
@@ -641,7 +636,7 @@ def main():
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"): break
         elif key == ord("g"): ev["loaded"] = True
-        elif key == ord("d"): ev["drop_msg"] = {"A": "red", "B": "blue", "C": "green"}
+        elif key == ord("d"): ev["drop_msg"] = parse_zone_colors({"A": "red", "B": "white", "C": "green"})
         elif key == ord("t"): ev["loaded"] = True; ev["drop_msg"] = {}   # test: run ONLY the 3x3 stage
         elif key == ord("r"): H = Hinv = None; last_vis = None; tag_mem.clear()
         elif key == ord("f"):                              # cycle image flip, then recalibrate
