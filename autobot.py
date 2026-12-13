@@ -1,4 +1,3 @@
-#  Claudes First Attempt
 #  Autobot firmware - ESP32 MicroPython (run/save from Thonny as main.py)
 #
 # Needs umqtt.simple. If missing: Thonny > Tools > Manage packages > "micropython-umqtt.simple"
@@ -14,6 +13,7 @@
 
 import network, time, json
 from machine import Pin, PWM
+import neopixel
 from umqtt.simple import MQTTClient
 
 # ---------- Network ----------
@@ -28,6 +28,8 @@ R_IN1, R_IN2 = 14, 27        # right drive motor (verified with wheel_test.py)
 BUCKET_PIN = 5             # servo: spins the 4-bucket wheel over the hole
 ARM_PIN = 18                 # servo: arm that swings side to side to aim the marble
 GATE_PIN = 19                # servo: blocks the hole under the bucket / opens to release one marble
+NEOPIXEL_PIN = 15            # NeoPixel data pin (D15)
+NEOPIXEL_COUNT = 2           # number of pixels (all show the same status color)
 
 # ---------- Tuning ----------
 PWM_FREQ = 20000
@@ -39,6 +41,7 @@ SLOT_ANGLES = (10, 65, 120, 175)
 BUCKET_HOME = SLOT_ANGLES[0]
 SERVO_MS_PER_DEG = 4         # estimated servo travel time (~0.15-0.2 s per 60 deg, with margin)
 SERVO_BASE_MS = 120          # extra settle time added to every bucket move
+BUCKET_DEG_PER_SEC = 60      # bucket wheel speed when changing slots (lower = slower/gentler; ~300+ = full speed)
 
 GATE_CLOSED, GATE_OPEN = 0, 90           # closed = covers hole, open = marble drops (calibrate)
 GATE_OPEN_MS, GATE_CLOSE_MS = 1000, 300 # gate stays open this long so the marble can leave / re-cover (tuned)
@@ -87,6 +90,26 @@ def set_motor(a, b, s):
 def drive_stop():
     set_motor(l1, l2, 0); set_motor(r1, r2, 0)
 
+# ---------- Status LED (NeoPixel) ----------
+# red = no WiFi | yellow = connecting to WiFi | blue = WiFi OK, MQTT not connected | green = MQTT connected
+LED_RED, LED_YELLOW, LED_BLUE, LED_GREEN = (40, 0, 0), (40, 25, 0), (0, 0, 40), (0, 40, 0)   # dim on purpose
+try:
+    np_led = neopixel.NeoPixel(Pin(NEOPIXEL_PIN), NEOPIXEL_COUNT)
+    print("NeoPixel ready on pin", NEOPIXEL_PIN)
+except Exception as e:
+    np_led = None
+    print("NeoPixel init failed:", e)
+
+def led(color):
+    if np_led is None:
+        return
+    try:
+        for i in range(NEOPIXEL_COUNT):
+            np_led[i] = color
+        np_led.write()
+    except Exception as e:
+        print("LED write failed:", e)
+
 # ---------- Servos ----------
 def make_servo(pin):
     return PWM(Pin(pin), freq=50)
@@ -124,9 +147,14 @@ def publish_status(evt, msg=None, **extra):
 B_IDLE, B_MOVING = 0, 1
 b_state = B_IDLE
 b_slot = 0
-b_angle = None           # last commanded bucket angle (None = unknown)
+b_angle = None           # last commanded bucket TARGET angle (None = unknown)
+b_cur = 0.0              # where the bucket servo is right now (moves gradually toward b_angle)
+b_from = 0.0
+b_dur = 0                # ms the ramp takes
 b_ms = 0
 b_wait = 0
+b_announce = True        # send "slot_ready" when the current bucket move finishes (not for the drive-mode park)
+pending_drop = None      # [arm_target] = a drop that arrived while the bucket was still moving; runs when it's ready
 
 D_IDLE, D_AIM, D_GATE_OPEN, D_GATE_CLOSE = 0, 1, 2, 3
 d_state = D_IDLE
@@ -135,28 +163,48 @@ d_wait = 0
 d_arm = False            # this drop uses the arm (3x3), so it also holds the arm in place afterwards
 arm_angle = None         # last commanded arm angle (None = unknown)
 
+def bucket_goto(target, announce):
+    """Move the bucket servo to `target` degrees, ramped at BUCKET_DEG_PER_SEC."""
+    global b_state, b_angle, b_ms, b_wait, b_cur, b_from, b_dur, b_announce
+    servo_write(gate, GATE_CLOSED)   # hole must be covered while the wheel turns
+    if b_angle is None:
+        # unknown start position: jump there (can't ramp from an unknown angle), assume worst-case full sweep
+        b_from = b_cur = target
+        b_dur = 0
+        b_wait = SERVO_BASE_MS + 180 * SERVO_MS_PER_DEG
+        servo_write(bucket, target)
+    else:
+        b_from = b_cur
+        b_dur = int(abs(target - b_cur) / BUCKET_DEG_PER_SEC * 1000)
+        b_wait = SERVO_BASE_MS + b_dur
+    b_angle = target
+    b_announce = announce
+    b_ms = time.ticks_ms()
+    b_state = B_MOVING
+
 def select_slot(slot):
-    global b_state, b_slot, b_angle, b_ms, b_wait
+    global b_slot
     if slot is None or slot < 0 or slot >= SLOTS:
         publish_status("error", "bad slot"); return
     if d_state != D_IDLE:
         publish_status("error", "drop busy"); return
-    target = SLOT_ANGLES[slot]
-    # unknown start position -> assume worst-case full sweep
-    travel = 180 if b_angle is None else abs(target - b_angle)
     b_slot = slot
-    servo_write(gate, GATE_CLOSED)   # hole must be covered while the wheel turns
-    servo_write(bucket, target)
-    b_angle = target
-    b_wait = SERVO_BASE_MS + travel * SERVO_MS_PER_DEG
-    b_ms = time.ticks_ms()
-    b_state = B_MOVING
+    bucket_goto(SLOT_ANGLES[slot], True)
 
 def bucket_update():
-    global b_state
-    if b_state == B_MOVING and time.ticks_diff(time.ticks_ms(), b_ms) > b_wait:
+    global b_state, b_cur
+    if b_state != B_MOVING:
+        return
+    el = time.ticks_diff(time.ticks_ms(), b_ms)
+    if b_dur > 0 and b_cur != b_angle:                   # ramp the servo gradually toward the target
+        f = min(1.0, el / b_dur)
+        b_cur = b_from + (b_angle - b_from) * f
+        servo_write(bucket, b_cur)
+    if el > b_wait:
+        b_cur = b_angle
         b_state = B_IDLE
-        publish_status("slot_ready", slot=b_slot)
+        if b_announce:
+            publish_status("slot_ready", slot=b_slot)
 
 def arm_target(msg):
     """Arm angle from {"ramp":0..2} or {"angle":0..180}; None if the message has neither."""
@@ -179,11 +227,13 @@ def move_arm(target):
 
 def start_drop(target=None):
     """Bucket must already be on its slot. target = arm angle for 3x3 drops; None = leave the arm alone."""
-    global d_state, d_ms, d_wait, d_arm
+    global d_state, d_ms, d_wait, d_arm, pending_drop
     if d_state != D_IDLE:
         publish_status("error", "drop busy"); return
-    if b_state != B_IDLE or b_angle is None:
+    if b_angle is None:
         publish_status("error", "bucket not ready"); return
+    if b_state != B_IDLE:                             # bucket still getting onto its slot: run the drop when it's there
+        pending_drop = [target]; return
     d_ms = time.ticks_ms()
     d_arm = target is not None
     if target is None:                      # zone drop: just open the gate
@@ -193,6 +243,13 @@ def start_drop(target=None):
         servo_write(gate, GATE_CLOSED)
         d_wait = move_arm(target) + ARM_SETTLE_MS     # travel time + extra time to stop wobbling
         d_state = D_AIM
+
+def pending_drop_update():
+    global pending_drop
+    if pending_drop is not None and b_state == B_IDLE and d_state == D_IDLE:
+        tgt = pending_drop[0]
+        pending_drop = None
+        start_drop(tgt)
 
 def dropper_update():
     global d_state, d_ms
@@ -209,9 +266,10 @@ def dropper_update():
 
 # ---------- Message handler ----------
 last_drive_ms = 0
+pulse_end = 0            # ticks_ms deadline of a timed drive pulse ({"l","r","ms"}); 0 = none
 
 def on_message(topic, payload):
-    global last_drive_ms, b_state, d_state
+    global last_drive_ms, b_state, d_state, pending_drop, pulse_end
     try:
         d = json.loads(payload) if payload else {}
     except Exception:
@@ -222,6 +280,8 @@ def on_message(topic, payload):
         set_motor(l1, l2, float(d.get("l", 0)))
         set_motor(r1, r2, float(d.get("r", 0)))
         last_drive_ms = time.ticks_ms()
+        # optional "ms": stop by ourselves after this long (fine turn nudges shorter than one camera frame)
+        pulse_end = time.ticks_add(last_drive_ms, int(d["ms"])) if d.get("ms") else 0
     elif t == "autobot/select":
         select_slot(d.get("slot"))
     elif t == "autobot/drop":
@@ -241,16 +301,19 @@ def on_message(topic, payload):
         servo_write(gate, GATE_CLOSED)
         b_state = B_IDLE
         d_state = D_IDLE
+        pending_drop = None
 
 # ---------- Connectivity ----------
 def wifi_connect():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
     if not wlan.isconnected():
+        led(LED_YELLOW)
         wlan.connect(WIFI_SSID, WIFI_PASS)
         t0 = time.ticks_ms()
         while not wlan.isconnected() and time.ticks_diff(time.ticks_ms(), t0) < 10000:
             time.sleep_ms(100)
+    led(LED_BLUE if wlan.isconnected() else LED_RED)
     return wlan.isconnected()
 
 def mqtt_connect():
@@ -261,10 +324,13 @@ def mqtt_connect():
     for t in (b"autobot/drive", b"autobot/select", b"autobot/drop", b"autobot/arm", b"autobot/stop"):
         client.subscribe(t)
     print("MQTT connected")
+    led(LED_GREEN)
+    publish_status("connected", "autobot online")
 
 # ---------- Main ----------
 def main():
-    global last_drive_ms
+    global last_drive_ms, pulse_end
+    led(LED_RED)
     servo_write(gate, GATE_CLOSED)
     move_arm(ARM_CENTER)
     select_slot(0)          # park bucket wheel at slot 0 (works before WiFi is up)
@@ -276,9 +342,12 @@ def main():
     while True:
         # Always service hardware, even if the network is down
         bucket_update()
+        pending_drop_update()
         dropper_update()
         if time.ticks_diff(time.ticks_ms(), last_drive_ms) > DRIVE_TIMEOUT_MS:
             drive_stop()    # watchdog
+        if pulse_end and time.ticks_diff(time.ticks_ms(), pulse_end) >= 0:
+            drive_stop(); pulse_end = 0     # timed pulse finished
 
         # Network
         if not connected:
@@ -290,6 +359,7 @@ def main():
                         connected = True
                 except Exception as e:
                     print("connect failed:", e)
+                    led(LED_BLUE if network.WLAN(network.STA_IF).isconnected() else LED_RED)
         else:
             try:
                 client.check_msg()
@@ -299,6 +369,7 @@ def main():
             except Exception as e:
                 print("mqtt error:", e)
                 connected = False
+                led(LED_BLUE if network.WLAN(network.STA_IF).isconnected() else LED_RED)
                 drive_stop()
 
         time.sleep_ms(2)
